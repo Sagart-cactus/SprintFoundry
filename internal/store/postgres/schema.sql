@@ -191,3 +191,26 @@ CREATE TABLE IF NOT EXISTS sf_skills (
     added_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (role, repository, name)
 );
+
+-- Drafts of a check suite and interface notes, stored by their approval
+-- digest when a person is shown them, so that the second `approve` approves
+-- exactly what was shown, on the base commit it was drafted against (design
+-- 0011). The baseline is what the draft did on the unchanged application, as
+-- shown; like the rationale, no approval depends on it. A draft is not a job.
+CREATE TABLE IF NOT EXISTS sf_drafts (
+    digest          text        PRIMARY KEY,
+    repository      text        NOT NULL,
+    source          text        NOT NULL,
+    issue_ref       text        NOT NULL,
+    issue_digest    text        NOT NULL,
+    base            text        NOT NULL,
+    base_branch     text        NOT NULL,
+    criteria_digest text        NOT NULL REFERENCES sf_inputs (digest),
+    suite_digest    text        NOT NULL REFERENCES sf_inputs (digest),
+    interface       text        NOT NULL DEFAULT '',
+    rationale       text        NOT NULL DEFAULT '',
+    builder_skills  text        NOT NULL DEFAULT '',
+    reviewer_skills text        NOT NULL DEFAULT '',
+    baseline        jsonb       NOT NULL DEFAULT '[]',
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
