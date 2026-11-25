@@ -15,6 +15,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/sagart-cactus/sprintfoundry/internal/textsafe"
 )
 
 // ErrRefused is returned for a Dockerfile the controller will not build.
@@ -49,13 +53,30 @@ func Check(content []byte, allowedBases []string) error {
 	}
 
 	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
+	// The builder and this check must split the file into the same lines
+	// and words. They agree on spaces, tabs and line feeds; any other
+	// control character or white space (a lone carriage return, a vertical
+	// tab, a no-break space) may be read differently, for example after a
+	// backslash that would then end an instruction for one and continue it
+	// for the other. Such a file is refused as a whole, as is a character a
+	// terminal would not show.
+	for n, l := range lines {
+		if !utf8.ValidString(l) {
+			return refuse(n+1, "the line is not valid UTF-8")
+		}
+		for _, r := range l {
+			if r != '\t' && (unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') || textsafe.Hidden(r)) {
+				return refuse(n+1, "character U+%04X is not allowed: only spaces and tabs may separate words", r)
+			}
+		}
+	}
 	stages := map[string]bool{}
 	stageCount := 0
 	sawInstruction := false
 
 	for i := 0; i < len(lines); i++ {
 		start := i + 1
-		line := strings.TrimSpace(lines[i])
+		line := trimBlanks(lines[i])
 		if line == "" {
 			continue
 		}
@@ -71,16 +92,18 @@ func Check(content []byte, allowedBases []string) error {
 		// Join continuation lines as the builder does: empty lines and
 		// comment lines inside a continued instruction are skipped, and the
 		// instruction goes on with the next line that has text.
+		// A line continues when it ends in a backslash followed by nothing
+		// but spaces and tabs, as the builder decides.
 		for strings.HasSuffix(line, "\\") && i+1 < len(lines) {
 			i++
-			next := strings.TrimSpace(lines[i])
+			next := trimBlanks(lines[i])
 			if next == "" || strings.HasPrefix(next, "#") {
 				continue
 			}
-			line = strings.TrimSpace(strings.TrimSuffix(line, "\\")) + " " + next
+			line = trimBlanks(strings.TrimSuffix(line, "\\")) + " " + next
 		}
 		sawInstruction = true
-		fields := strings.Fields(line)
+		fields := strings.FieldsFunc(line, isBlank)
 		keyword := strings.ToUpper(fields[0])
 		args := fields[1:]
 		if keyword == "ONBUILD" && len(args) > 0 {
@@ -174,6 +197,13 @@ func Check(content []byte, allowedBases []string) error {
 	}
 	return nil
 }
+
+// isBlank reports whether r separates words: a space or a tab, the only
+// white space the check lets through.
+func isBlank(r rune) bool { return r == ' ' || r == '\t' }
+
+// trimBlanks removes spaces and tabs around a line.
+func trimBlanks(s string) string { return strings.Trim(s, " \t") }
 
 // splitFlags separates the leading --flags of an instruction from the rest.
 func splitFlags(args []string) (flags, rest []string) {

@@ -30,7 +30,9 @@ func TestCheckAllowsOrdinaryDockerfiles(t *testing.T) {
 		"every instruction": "FROM " + python + " AS app\nARG VERSION=1\nLABEL org.example.version=$VERSION\nMAINTAINER someone\nENV MODE=test\n" +
 			"WORKDIR /srv\nCOPY --chown=65532 app.py .\nVOLUME /data\nEXPOSE 8080\nSTOPSIGNAL SIGTERM\nSHELL [\"/bin/sh\", \"-c\"]\n" +
 			"HEALTHCHECK --interval=30s CMD true\nonbuild run true\nUSER 65532\nCMD [\"serve\"]\nENTRYPOINT [\"python\", \"/srv/app.py\"]\n",
-		"local ADD": "FROM " + python + "\nADD vendor.tar.gz /opt/\n",
+		"non-ASCII text in a label": "FROM " + python + "\nLABEL org.example.title=\"Fakturaübersicht für Café Zoë\"\r\nRUN true\r\n",
+		"blanks after a backslash":  "FROM " + python + "\nRUN echo one && \\ \t \n\techo two\n",
+		"local ADD":                 "FROM " + python + "\nADD vendor.tar.gz /opt/\n",
 	}
 	for name, content := range ok {
 		if err := Check([]byte(content), bases); err != nil {
@@ -85,6 +87,13 @@ func TestCheckRefusesWhatReachesOutsideTheBuild(t *testing.T) {
 		"ONBUILD of ONBUILD":                              {"FROM " + python + "\nONBUILD ONBUILD RUN true\n", "not a Dockerfile instruction"},
 		"RUN with an upper-case mount flag":               {"FROM " + python + "\nRUN --MOUNT=type=cache,target=/c true\n", "is not allowed"},
 		"RUN with a mount flag and no value":              {"FROM " + python + "\nRUN --mount type=cache,target=/c true\n", "is not allowed"},
+		"a no-break space after a backslash":              {"FROM " + python + "\nRUN true \\\u00a0\nRUN --mount=type=cache,target=/c true\n", "U+00A0"},
+		"a vertical tab after a backslash":                {"FROM " + python + "\nRUN true \\\v\nRUN --mount=type=cache,target=/c true\n", "U+000B"},
+		"a form feed after a backslash":                   {"FROM " + python + "\nRUN true \\\f\nRUN --mount=type=cache,target=/c true\n", "U+000C"},
+		"a lone carriage return after a backslash":        {"FROM " + python + "\nRUN true \\\r\r\nRUN --mount=type=cache,target=/c true\n", "U+000D"},
+		"an unpinned base hidden after a no-break space":  {"FROM " + python + "\nRUN true \\\u00a0\nFROM evil.example/x\n", "U+00A0"},
+		"a zero-width space":                              {"FROM " + python + "\nRUN\u200b --mount=type=cache,target=/c true\n", "U+200B"},
+		"invalid UTF-8":                                   {"FROM " + python + "\nLABEL x=\xff\n", "not valid UTF-8"},
 		"a here-document":                                 {"FROM " + python + "\nRUN <<EOF\necho hi\nEOF\n", "here-document"},
 		"RUN with an ssh mount":                           {"FROM " + python + "\nRUN --mount=type=ssh git clone git@github.com:x/y\n", `mount type "ssh"`},
 		"RUN with a mount from another image":             {"FROM " + python + "\nRUN --mount=type=bind,from=evil.example/x,target=/x true\n", "from outside this build"},
