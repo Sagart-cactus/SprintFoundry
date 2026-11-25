@@ -70,7 +70,7 @@ func Load(dir string) (Skill, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if d.Name() == ".git" {
+		if strings.EqualFold(d.Name(), ".git") {
 			return invalid("%s is a git entry, which a skill must not carry", rel)
 		}
 		if d.IsDir() {
@@ -149,28 +149,33 @@ func FromArchive(data []byte) (Skill, error) {
 	if prefix != s.Name {
 		return Skill{}, invalid("archive folder %q does not match skill name %q", prefix, s.Name)
 	}
-	// Keep the bytes the store holds, so the digest stays the stored one.
-	s.Archive = append([]byte(nil), data...)
-	s.Digest = digest(s.Archive)
+	// The archive must be exactly what Load would have built from these
+	// files. This refuses duplicate paths, odd modes, owners, times,
+	// extension headers and bytes after the end marker.
+	if !bytes.Equal(s.Archive, data) {
+		return Skill{}, invalid("archive is not in canonical form")
+	}
 	return s, nil
 }
 
 // Contains reports whether any file holds the secret.
-func (s Skill) Contains(secret string) bool {
+// It returns an error when the archive cannot be read, so that a corrupt
+// skill is never taken for a clean one.
+func (s Skill) Contains(secret string) (bool, error) {
 	if secret == "" {
-		return false
+		return false, nil
 	}
 	files, err := readArchive(s.Archive)
 	if err != nil {
-		return false
+		return false, err
 	}
 	needle := []byte(secret)
 	for _, f := range files {
 		if bytes.Contains(f.data, needle) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // FileBlobs returns the Git blob ID of every file, in path order.
@@ -195,6 +200,9 @@ func readArchive(data []byte) ([]file, error) {
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if len(files) == 0 {
+				return nil, invalid("archive holds no files")
+			}
 			return files, nil
 		}
 		if err != nil {
@@ -210,24 +218,42 @@ func readArchive(data []byte) ([]file, error) {
 }
 
 func build(files []file) (Skill, error) {
+	if len(files) > maxFiles {
+		return Skill{}, invalid("more than %d files", maxFiles)
+	}
+	var total int
+	for _, f := range files {
+		total += len(f.data)
+	}
+	if total > maxBytes {
+		return Skill{}, invalid("more than %d bytes", maxBytes)
+	}
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 	var skillMD []byte
-	for _, f := range files {
-		for _, part := range strings.Split(f.path, "/") {
-			if part == ".git" {
-				return Skill{}, invalid("%s is inside a git entry, which a skill must not carry", f.path)
-			}
+	for i, f := range files {
+		if i > 0 && files[i-1].path == f.path {
+			return Skill{}, invalid("path %q appears twice", f.path)
 		}
-		if utf8.Valid(f.data) && !bytes.Contains(f.data, []byte{0}) {
-			for _, r := range string(f.data) {
-				if textsafe.Hidden(r) {
-					return Skill{}, invalid("%s holds the hidden character U+%04X", f.path, r)
-				}
+		if err := checkName(f.path); err != nil {
+			return Skill{}, err
+		}
+		// The hidden-character scan decodes every file and skips NUL and
+		// bytes that are not UTF-8, so a NUL byte or a binary tail cannot hide
+		// text the agent reads.
+		for b := f.data; len(b) > 0; {
+			r, n := utf8.DecodeRune(b)
+			if r == utf8.RuneError && n == 1 {
+				b = b[1:]
+				continue
 			}
-		} else if f.path == manifest {
-			return Skill{}, invalid("%s is not valid text", manifest)
-		} else if strings.HasSuffix(f.path, ".md") && !bytes.Contains(f.data, []byte{0}) {
-			return Skill{}, invalid("%s is not valid UTF-8", f.path)
+			if r != 0 && textsafe.Hidden(r) {
+				return Skill{}, invalid("%s holds the hidden character U+%04X", f.path, r)
+			}
+			b = b[n:]
+		}
+		isText := utf8.Valid(f.data) && !bytes.Contains(f.data, []byte{0})
+		if !isText && (f.path == manifest || strings.HasSuffix(f.path, ".md")) {
+			return Skill{}, invalid("%s is not valid text", f.path)
 		}
 		if f.path == manifest {
 			skillMD = f.data
@@ -256,7 +282,7 @@ func build(files []file) (Skill, error) {
 			Format:   tar.FormatUSTAR,
 		}
 		if err := tw.WriteHeader(h); err != nil {
-			return Skill{}, err
+			return Skill{}, invalid("path %q cannot be archived: %v", f.path, err)
 		}
 		if _, err := tw.Write(f.data); err != nil {
 			return Skill{}, err
@@ -267,6 +293,28 @@ func build(files []file) (Skill, error) {
 	}
 	archive := buf.Bytes()
 	return Skill{Name: name, Description: description, Archive: archive, Digest: digest(archive)}, nil
+}
+
+// checkName keeps names to printable ASCII that USTAR can hold unchanged,
+// and refuses .git at any depth.
+func checkName(p string) error {
+	if len(p) > 80 {
+		return invalid("path %q is longer than 80 bytes", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] > 0x7e {
+			return invalid("path %q holds a character outside printable ASCII", p)
+		}
+	}
+	for _, part := range strings.Split(p, "/") {
+		if part == "" || part == "." || part == ".." {
+			return invalid("path %q is not a clean relative path", p)
+		}
+		if strings.EqualFold(part, ".git") {
+			return invalid("%s is inside a git entry, which a skill must not carry", p)
+		}
+	}
+	return nil
 }
 
 func frontMatter(md []byte) (name, description string, err error) {
