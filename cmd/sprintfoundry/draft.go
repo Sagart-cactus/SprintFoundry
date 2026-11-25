@@ -311,6 +311,9 @@ type draftArgs struct {
 	BaseImage string
 	Spec      runspec.Spec
 	Labels    map[string]string
+	// script, when set, runs in the reviewer's sandbox instead of Codex.
+	// Only tests set it.
+	script string
 }
 
 // reviewerMaxTokens caps the output of each reviewer model request, as
@@ -356,9 +359,11 @@ var draftWith = func(ctx context.Context, env *environment, a draftArgs) (review
 		return reviewer.Draft{}, err
 	}
 
-	script, err := sandboxed.CodexIn("/workspace", "http://"+net.ProxyHost+":8080/v1", a.Model)
-	if err != nil {
-		return reviewer.Draft{}, err
+	script := a.script
+	if script == "" {
+		if script, err = sandboxed.CodexIn("/workspace", "http://"+net.ProxyHost+":8080/v1", a.Model); err != nil {
+			return reviewer.Draft{}, err
+		}
 	}
 	work, err := os.MkdirTemp(env.home.Dir, ".draft-")
 	if err != nil {
@@ -381,9 +386,12 @@ var draftWith = func(ctx context.Context, env *environment, a draftArgs) (review
 
 // waitForPreview asks the preview's health path from a short-lived container
 // on the same internal network until it answers with the expected status.
+// Without a health path there is nothing to wait for, and a preview that is
+// not ready yet would look like one that answers nothing: it is refused, as
+// the run spec parser refuses it.
 func waitForPreview(ctx context.Context, cli container.CLI, image, network, name, previewURL string, health runspec.Health, labels map[string]string) error {
-	if health.Path == "" {
-		return nil
+	if !strings.HasPrefix(health.Path, "/") {
+		return fmt.Errorf("the run spec gives no health path for the preview (%q), so its readiness cannot be checked", health.Path)
 	}
 	const script = `code=none
 for i in $(seq 1 120); do
