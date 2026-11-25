@@ -51,6 +51,24 @@ func TestCodexScript(t *testing.T) {
 			t.Errorf("script lacks %q:\n%s", want, script)
 		}
 	}
+	// The builder's script is pinned byte for byte: CodexIn must not change it.
+	const builderScript = `mkdir -p "${CODEX_HOME:-$HOME/.codex}" && codex exec --json --skip-git-repo-check --ephemeral ` +
+		`--dangerously-bypass-approvals-and-sandbox --cd /workspace/repo -m gpt-5 ` +
+		`-c 'model_providers.sf={ name = "sprintfoundry proxy", base_url = "http://sf-run-abc-proxy:8080/v1", wire_api = "responses" }' ` +
+		`-c 'model_provider="sf"' -c 'check_for_update_on_startup=false' -c 'analytics.enabled=false' ` +
+		`-c 'web_search="disabled"' - < /sf/task.md`
+	if script != builderScript {
+		t.Errorf("the builder's script changed:\n got %q\nwant %q", script, builderScript)
+	}
+	reviewer, err := CodexIn("/workspace", "http://sf-run-abc-proxy:8080/v1", "gpt-5")
+	if err != nil || reviewer != strings.Replace(builderScript, "--cd /workspace/repo ", "--cd /workspace ", 1) {
+		t.Errorf("CodexIn(/workspace) = %q, %v", reviewer, err)
+	}
+	for _, dir := range []string{"", "workspace", "/workspace/", "/work space", "/workspace;rm -rf /", "/workspace/../etc", "/a//b", "/$HOME"} {
+		if _, err := CodexIn(dir, "http://sf-run-abc-proxy:8080/v1", "gpt-5"); err == nil {
+			t.Errorf("CodexIn(%q) was accepted", dir)
+		}
+	}
 	if _, err := Codex("http://sf-run-abc-proxy:8080/v1", "qwen2.5-coder:7b"); err != nil {
 		t.Errorf("a local model name was refused: %v", err)
 	}

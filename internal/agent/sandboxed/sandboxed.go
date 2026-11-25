@@ -103,7 +103,7 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 	} else if a.previous != nil {
 		inputs["previous.patch"] = a.previous.Patch
 	}
-	if err := a.Sandbox.CopyIn(ctx, id, "/sf", tarOf(inputs)); err != nil {
+	if err := a.Sandbox.CopyIn(ctx, id, "/sf", TarOf(inputs)); err != nil {
 		return agent.Change{}, err
 	}
 
@@ -118,7 +118,7 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 		"git config user.name builder; git config user.email builder@sprintfoundry.invalid; " +
 		"if [ -s /sf/previous.patch ]; then git apply --binary /sf/previous.patch; fi"
 	if res, err := sh(setup); err != nil || res.ExitCode != 0 {
-		return agent.Change{}, fmt.Errorf("sandboxed: prepare the repository: %v: %s", err, tail(append(res.Stdout, res.Stderr...), 400))
+		return agent.Change{}, fmt.Errorf("sandboxed: prepare the repository: %v: %s", err, Tail(append(res.Stdout, res.Stderr...), 400))
 	}
 
 	// The skills go in the home directory, after the repository is ready,
@@ -137,18 +137,18 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 	res, err := a.Sandbox.Exec(ctx, id, sandbox.Command{Args: []string{"sh", "-c", "cd /workspace/repo && " + a.Script},
 		MaxOutput: 64 << 10, KeepTail: true})
 	if a.Log != nil && (len(res.Stdout) > 0 || len(res.Stderr) > 0) {
-		a.Log("%s output (last lines): %s", a.Label, tail(append(res.Stdout, res.Stderr...), 600))
+		a.Log("%s output (last lines): %s", a.Label, Tail(append(res.Stdout, res.Stderr...), 600))
 	}
 	if err != nil {
 		return agent.Change{}, fmt.Errorf("sandboxed: run %s: %w", a.Label, err)
 	}
 	if res.ExitCode != 0 {
-		return agent.Change{}, fmt.Errorf("sandboxed: %s exited with %d: %s", a.Label, res.ExitCode, tail(res.Stderr, 400))
+		return agent.Change{}, fmt.Errorf("sandboxed: %s exited with %d: %s", a.Label, res.ExitCode, Tail(res.Stderr, 400))
 	}
 
 	treeOut, err := sh("cd /workspace/repo && git add -A && git write-tree")
 	if err != nil || treeOut.ExitCode != 0 {
-		return agent.Change{}, fmt.Errorf("sandboxed: read the result: %v %s", err, tail(treeOut.Stderr, 400))
+		return agent.Change{}, fmt.Errorf("sandboxed: read the result: %v %s", err, Tail(treeOut.Stderr, 400))
 	}
 	tree := strings.TrimSpace(string(treeOut.Stdout))
 	if !objectID.MatchString(tree) {
@@ -158,7 +158,7 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 		Args:      []string{"sh", "-c", "cd /workspace/repo && git diff --binary --no-renames --cached " + base},
 		MaxOutput: gitimport.MaxPatchBytes + 1})
 	if err != nil || patchOut.ExitCode != 0 {
-		return agent.Change{}, fmt.Errorf("sandboxed: export the change: %v %s", err, tail(patchOut.Stderr, 400))
+		return agent.Change{}, fmt.Errorf("sandboxed: export the change: %v %s", err, Tail(patchOut.Stderr, 400))
 	}
 	if patchOut.Truncated {
 		return agent.Change{}, fmt.Errorf("sandboxed: the change is larger than %d bytes", gitimport.MaxPatchBytes)
@@ -166,17 +166,12 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 	if len(bytes.TrimSpace(patchOut.Stdout)) == 0 {
 		return agent.Change{}, ErrNoChange
 	}
-	change := agent.Change{Patch: patchOut.Stdout, TestedTree: tree, Summary: tail(res.Stdout, 2000)}
+	change := agent.Change{Patch: patchOut.Stdout, TestedTree: tree, Summary: Tail(res.Stdout, 2000)}
 	// The description is optional: a builder that wrote none still hands
-	// over its change.
-	// A FIFO swapped in after the check would block the read: bound it.
-	readCtx, cancelRead := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelRead()
-	desc, err := a.Sandbox.Exec(readCtx, id, sandbox.Command{
-		Args: []string{"sh", "-c", "if [ -f " + DescriptionPath + " ] && [ ! -L " + DescriptionPath + " ]; then head -c " +
-			strconv.Itoa(MaxDescriptionBytes) + " " + DescriptionPath + "; fi"}, MaxOutput: MaxDescriptionBytes})
-	if err == nil && desc.ExitCode == 0 {
-		change.Title, change.Body = ParseDescription(desc.Stdout)
+	// over its change, and a longer one is cut.
+	desc, err := ReadOutput(ctx, a.Sandbox, id, DescriptionPath, MaxDescriptionBytes)
+	if err == nil || errors.Is(err, ErrOutputTooLarge) {
+		change.Title, change.Body = ParseDescription(desc)
 	}
 	a.previous = &change
 	return change, nil
@@ -336,7 +331,40 @@ func SkillsTar(sk []skills.Skill) (*bytes.Buffer, error) {
 	return &buf, nil
 }
 
-func tarOf(files map[string][]byte) *bytes.Buffer {
+// ErrNoOutput is returned by ReadOutput when the file is missing, or is not
+// a regular file.
+var ErrNoOutput = errors.New("sandboxed: no such output file")
+
+// ErrOutputTooLarge is returned by ReadOutput, with the first limit bytes,
+// when the file is longer than limit.
+var ErrOutputTooLarge = errors.New("sandboxed: output file too large")
+
+// ReadOutput reads a file an agent wrote in its sandbox, at most limit bytes.
+// Only a regular file counts: a symbolic link, a directory or a FIFO is
+// ErrNoOutput. A FIFO swapped in after the check would block the read, so
+// the read is bounded to 10 seconds.
+func ReadOutput(ctx context.Context, sb sandbox.Sandbox, id, path string, limit int) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// The path and the bound are arguments, never part of the script.
+	const read = `if [ -f "$1" ] && [ ! -L "$1" ]; then exec head -c "$2" "$1"; fi; exit 66`
+	res, err := sb.Exec(ctx, id, sandbox.Command{
+		Args: []string{"sh", "-c", read, "sh", path, strconv.Itoa(limit + 1)}, MaxOutput: limit + 1})
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("sandboxed: read %s: %w", path, err)
+	case res.ExitCode == 66:
+		return nil, fmt.Errorf("%w: %s", ErrNoOutput, path)
+	case res.ExitCode != 0:
+		return nil, fmt.Errorf("sandboxed: read %s: exit %d: %s", path, res.ExitCode, Tail(res.Stderr, 200))
+	case len(res.Stdout) > limit:
+		return res.Stdout[:limit], fmt.Errorf("%w: %s is larger than %d bytes", ErrOutputTooLarge, path, limit)
+	}
+	return res.Stdout, nil
+}
+
+// TarOf packs files into a tar stream, each a regular file of mode 0644.
+func TarOf(files map[string][]byte) *bytes.Buffer {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for name, data := range files {
@@ -347,10 +375,10 @@ func tarOf(files map[string][]byte) *bytes.Buffer {
 	return &buf
 }
 
-// tail returns the end of the agent's output, made safe to print: control
+// Tail returns the end of the agent's output, made safe to print: control
 // characters, which could rewrite what the person sees in a terminal, are
 // replaced.
-func tail(b []byte, n int) string {
+func Tail(b []byte, n int) string {
 	s := strings.TrimSpace(string(b))
 	if len(s) > n {
 		s = s[len(s)-n:]
@@ -372,9 +400,20 @@ func tail(b []byte, n int) string {
 
 // Codex returns the script that runs Codex CLI against the proxy, which
 // serves the OpenAI Responses API at proxyURL (for example
-// http://sf-run-proxy:8080/v1). Codex's own sandbox is turned off because the
-// container is the sandbox; inside it, Codex's sandbox could not start.
+// http://sf-run-proxy:8080/v1), in the builder's checkout. Codex's own
+// sandbox is turned off because the container is the sandbox; inside it,
+// Codex's sandbox could not start.
 func Codex(proxyURL, model string) (string, error) {
+	return CodexIn("/workspace/repo", proxyURL, model)
+}
+
+var codexDir = regexp.MustCompile(`^(/[a-z0-9_-]+)+$`)
+
+// CodexIn is Codex run in dir, an absolute path of plain lower-case names.
+func CodexIn(dir, proxyURL, model string) (string, error) {
+	if !codexDir.MatchString(dir) {
+		return "", fmt.Errorf("sandboxed: directory %q is not of the expected form", dir)
+	}
 	if !regexp.MustCompile(`^http://[a-z0-9-]+:[0-9]+/v1$`).MatchString(proxyURL) {
 		return "", fmt.Errorf("sandboxed: proxy URL %q is not of the expected form", proxyURL)
 	}
@@ -386,7 +425,7 @@ func Codex(proxyURL, model string) (string, error) {
 	// sandbox's home is a fresh in-memory directory.
 	return "mkdir -p \"${CODEX_HOME:-$HOME/.codex}\" && " +
 		"codex exec --json --skip-git-repo-check --ephemeral --dangerously-bypass-approvals-and-sandbox " +
-		"--cd /workspace/repo -m " + model + " " +
+		"--cd " + dir + " -m " + model + " " +
 		"-c '" + provider + "' -c 'model_provider=\"sf\"' " +
 		"-c 'check_for_update_on_startup=false' -c 'analytics.enabled=false' " +
 		// Web search runs on the provider's side; the proxy would refuse
@@ -395,12 +434,13 @@ func Codex(proxyURL, model string) (string, error) {
 		"- < /sf/task.md", nil
 }
 
-// CodexImageDockerfile is the agent image: Node, Git and a pinned Codex CLI.
+// CodexImageDockerfile is the agent image: Node, Git, curl (the reviewer
+// uses it to explore the preview) and a pinned Codex CLI.
 // The controller builds it with network access; it contains nothing a
 // builder wrote.
 const CodexImageDockerfile = `FROM docker.io/library/node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates \
+ && apt-get install -y --no-install-recommends git ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g @openai/codex@0.171.0 \
  && npm cache clean --force
