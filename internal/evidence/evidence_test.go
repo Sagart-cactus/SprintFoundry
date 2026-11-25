@@ -148,6 +148,55 @@ func TestEvidenceCarriesEveryBinding(t *testing.T) {
 	}
 }
 
+func TestEvidenceNamesTheBuilderSkills(t *testing.T) {
+	e := evaluation(checks.Passed)
+	e.BuilderSkills = "sha256:" + h("6")
+	st, err := NewEvidence(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := st.Marshal()
+	_, pred, err := ParseTestResult(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := pred.Config("builder-skills")
+	if !ok || len(d.Digest) != 1 || d.Digest["sha256"] != h("6") {
+		t.Errorf("builder-skills = %+v, %v; want digest %s", d, ok, h("6"))
+	}
+	// It follows the run spec, the other input frozen with the job.
+	var names []string
+	for _, c := range pred.Configuration {
+		names = append(names, c.Name)
+	}
+	want := "criteria check-suite run-spec builder-skills runner-image source-commit source-tree run"
+	if got := strings.Join(names, " "); got != want {
+		t.Errorf("configuration %s, want %s", got, want)
+	}
+}
+
+// A job without builder skills signs exactly the statement it signed before
+// skills existed: the digests below are of statements made before the field
+// was added.
+func TestEvidenceWithoutSkillsIsUnchanged(t *testing.T) {
+	for want, e := range map[string]Evaluation{
+		"sha256:00a6868f4f3aabb1623137ce01fc0d0252083aba4c93889a59f56c4fb2ea5a8f": evaluation(checks.Passed),
+		"sha256:411fbcfa9572ad7727a3e74d509ef8aced0d8e12fb38a75896e093cd29d2e439": evaluation(checks.Passed, checks.Failed),
+	} {
+		st, err := NewEvidence(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := st.Marshal()
+		if got := Digest(payload); got != want {
+			t.Errorf("statement %s, want %s:\n%s", got, want, payload)
+		}
+		if strings.Contains(string(payload), "builder-skills") {
+			t.Errorf("a statement without builder skills names them:\n%s", payload)
+		}
+	}
+}
+
 func TestEvidenceRefusesIncompleteInput(t *testing.T) {
 	breakers := map[string]func(*Evaluation){
 		"tag instead of digest":    func(e *Evaluation) { e.ImageDigest = "latest" },
@@ -164,6 +213,7 @@ func TestEvidenceRefusesIncompleteInput(t *testing.T) {
 		"report without any check": func(e *Evaluation) { e.Report = checks.Report{Result: checks.Passed} },
 		"no key for naming checks": func(e *Evaluation) { e.NameKey = nil },
 		"a short naming key":       func(e *Evaluation) { e.NameKey = []byte("short") },
+		"short builder skills":     func(e *Evaluation) { e.BuilderSkills = "sha256:abc" },
 	}
 	for name, breakIt := range breakers {
 		t.Run(name, func(t *testing.T) {

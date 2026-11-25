@@ -32,6 +32,7 @@ import (
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox/containerbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/signer"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres"
 	"github.com/sagart-cactus/sprintfoundry/internal/textsafe"
 )
@@ -141,9 +142,10 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 	again := fs.Bool("again", false, "approve although the issue already has a job (a new job gets a new evaluation allowance)")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, "Usage: sprintfoundry approve --repo OWNER/NAME (--issue N | --linear ENG-123) --checks F [--runspec F] [--digest D]\n\n"+
-			"Freezes an issue's title and body as the criteria of a job, with the check suite and run spec.\n"+
-			"The issue is a GitHub issue of the repository, or a Linear issue; the change goes to the repository.\n"+
-			"The first call shows the text and its digest; a second call with --digest approves exactly that\n"+
+			"Freezes an issue's title and body as the criteria of a job, with the check suite, the run spec and\n"+
+			"the skills registered for each role. The issue is a GitHub issue of the repository, or a Linear\n"+
+			"issue; the change goes to the repository. The first call shows the text, its digest and the skills\n"+
+			"each role would get; a second call with --digest approves exactly that\n"+
 			"text, so an edit to the issue in between is caught. Later edits to the issue change nothing.\n\n")
 		fs.PrintDefaults()
 	}
@@ -199,21 +201,7 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	got := postgres.Digest(criteria)
-	if *digest == "" {
-		fmt.Fprintf(stdout, "The criteria for issue %s, to be built on %s, would be:\n\n", issue.ref(), *repo)
-		for _, line := range strings.Split(strings.TrimRight(string(criteria), "\n"), "\n") {
-			fmt.Fprintf(stdout, "  | %s\n", line)
-		}
-		again := append([]string{"sprintfoundry", "approve", "--repo", *repo}, issue.flag()...)
-		again = append(again, "--checks", *checksPath)
-		if *specPath != "" {
-			again = append(again, "--runspec", *specPath)
-		}
-		again = append(again, "--digest", got)
-		fmt.Fprintf(stdout, "\nCriteria digest: %s\nIf this is what should be built, approve exactly this text:\n  %s\n", got, shellQuote(again))
-		return 3
-	}
-	if *digest != got {
+	if *digest != "" && *digest != got {
 		return fail(fmt.Errorf("the issue changed since its text was shown (digest now %s); read it again", got))
 	}
 
@@ -223,6 +211,29 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	defer env.store.Close()
 	repository := githubRepository(*repo)
+	// The skills each role gets are resolved now: shown on the first call,
+	// frozen with the job on the second.
+	resolved, err := resolveRoleSkills(ctx, env.store, repository)
+	if err != nil {
+		return fail(err)
+	}
+	if *digest == "" {
+		fmt.Fprintf(stdout, "The criteria for issue %s, to be built on %s, would be:\n\n", issue.ref(), *repo)
+		for _, line := range strings.Split(strings.TrimRight(string(criteria), "\n"), "\n") {
+			fmt.Fprintf(stdout, "  | %s\n", line)
+		}
+		fmt.Fprintln(stdout)
+		resolved.write(stdout)
+		again := append([]string{"sprintfoundry", "approve", "--repo", *repo}, issue.flag()...)
+		again = append(again, "--checks", *checksPath)
+		if *specPath != "" {
+			again = append(again, "--runspec", *specPath)
+		}
+		again = append(again, "--digest", got)
+		fmt.Fprintf(stdout, "\nCriteria digest: %s\nIf this is what should be built, approve exactly this text:\n  %s\n", got, shellQuote(again))
+		return 3
+	}
+
 	// Every new text of an issue would start with a fresh allowance and a
 	// fresh request cap. Say so, and ask for it explicitly.
 	jobs, err := env.store.Jobs(ctx)
@@ -297,6 +308,11 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 	if issue.source == postgres.SourceLinear {
 		job.ID = linearJobID(repository, issue.key, got)
 	}
+	// The criteria are the issue text alone, so the two digests are equal.
+	job.IssueDigest = got
+	if err := resolved.freeze(ctx, env.store, &job); err != nil {
+		return fail(err)
+	}
 	if job.Inputs.CriteriaDigest, err = env.store.PutInput(ctx, "criteria", criteria); err != nil {
 		return fail(err)
 	}
@@ -314,13 +330,66 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// roleSkills are the skills each role gets for a repository.
+type roleSkills struct {
+	builder, reviewer postgres.SkillList
+}
+
+func resolveRoleSkills(ctx context.Context, s *postgres.Store, repository string) (roleSkills, error) {
+	builder, err := s.ResolveSkills(ctx, postgres.RoleBuilder, repository)
+	if err != nil {
+		return roleSkills{}, err
+	}
+	reviewer, err := s.ResolveSkills(ctx, postgres.RoleReviewer, repository)
+	if err != nil {
+		return roleSkills{}, err
+	}
+	return roleSkills{builder: builder, reviewer: reviewer}, nil
+}
+
+// write shows each role's skills by name and short digest.
+func (r roleSkills) write(w io.Writer) {
+	for _, role := range []struct {
+		name string
+		list postgres.SkillList
+	}{{postgres.RoleBuilder, r.builder}, {postgres.RoleReviewer, r.reviewer}} {
+		names := "none"
+		if len(role.list) > 0 {
+			var each []string
+			for _, sk := range role.list {
+				each = append(each, fmt.Sprintf("%s (%s)", sk.Name, shortDigest(sk.Digest)))
+			}
+			names = strings.Join(each, ", ")
+		}
+		fmt.Fprintf(w, "Skills the %s would get: %s\n", role.name, printable(names))
+	}
+}
+
+// freeze stores each role's skill list with the job. A role without skills
+// leaves its digest empty.
+func (r roleSkills) freeze(ctx context.Context, s *postgres.Store, job *postgres.Job) error {
+	var err error
+	if len(r.builder) > 0 {
+		if job.BuilderSkills, err = s.FreezeSkillList(ctx, r.builder); err != nil {
+			return err
+		}
+	}
+	if len(r.reviewer) > 0 {
+		if job.ReviewerSkills, err = s.FreezeSkillList(ctx, r.reviewer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func serveCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	home := homeFlag(fs)
 	workers := fs.Int("workers", 2, "how many jobs run at once")
 	once := fs.Bool("once", false, "stop when no job is left instead of waiting for more")
-	model := fs.String("model", "gpt-5", "the model Codex CLI uses")
+	model := fs.String("model", "gpt-5", "the model Codex CLI uses, unless --builder-model names another")
+	builderModel := fs.String("builder-model", "", "the model the builder uses (default: the value of --model)")
 	upstream := fs.String("upstream", "https://api.openai.com", "the model API the proxy forwards to")
 	perAttempt := fs.Int64("max-requests", 40, "the most model requests one builder attempt may make")
 	autoPublish := fs.Bool("auto-publish", false, "push a passing change and open its pull request without waiting for `sprintfoundry publish`.\nPushing runs the repository's own CI on the builder's code, with that CI's secrets")
@@ -336,6 +405,9 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *builderModel == "" {
+		*builderModel = *model
 	}
 	key := os.Getenv("OPENAI_API_KEY")
 	if key == "" {
@@ -405,10 +477,16 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 				return controller.JobDeps{}, controller.JobSettings{}, err
 			}
 			log := func(format string, args ...any) { say("["+job.ID+"] "+format, args...) }
+			// The skills frozen with the job; a job approved without any
+			// has none.
+			builderSkills, skillBlobs, err := controller.LoadSkills(ctx, env.store, job.BuilderSkills)
+			if err != nil {
+				return controller.JobDeps{}, controller.JobSettings{}, err
+			}
 			builder := &attemptAgent{env: env, labels: labels, jobID: job.ID, work: work, storeDir: storeDir, parent: job.Base,
 				agentImage: agentImage, proxyCfg: containerbox.ProxyConfig{Image: proxyImage, Preset: "openai-responses",
-					Upstream: *upstream, Key: key, MaxRequests: *perAttempt, Model: *model, MaxTokens: *maxTokens, TempDir: env.home.Dir},
-				model: *model, log: log}
+					Upstream: *upstream, Key: key, MaxRequests: *perAttempt, Model: *builderModel, MaxTokens: *maxTokens, TempDir: env.home.Dir},
+				model: *builderModel, skills: builderSkills, log: log}
 			deps := controller.JobDeps{
 				Deps: controller.Deps{Signer: env.signer, Agent: builder, Build: env.build, Now: time.Now, Log: log,
 					Evaluate: func(ctx context.Context, req evaluate.Request) (evaluate.Result, error) {
@@ -420,7 +498,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 			return deps, controller.JobSettings{
 				RepairRounds: *repairs, RequestsPerAttempt: int(*perAttempt), RequestCap: *requestCap, MaxAttempts: 2,
 				Purpose: signer.PurposeDemo, ImageName: job.Repository, DigestKind: evidence.ImageConfig,
-				RunnerImage: runnerImage, NameKey: env.nameKey, Labels: labels, AutoPublish: *autoPublish,
+				RunnerImage: runnerImage, NameKey: env.nameKey, Labels: labels, AutoPublish: *autoPublish, SkillBlobs: skillBlobs,
 			}, nil
 		},
 	}
@@ -528,7 +606,10 @@ type attemptAgent struct {
 	agentImage       string
 	proxyCfg         containerbox.ProxyConfig
 	model            string
-	log              func(string, ...any)
+	// skills are the job's frozen builder skills, copied into the sandbox
+	// for every attempt.
+	skills []skills.Skill
+	log    func(string, ...any)
 }
 
 func (a *attemptAgent) Name() string { return "Codex CLI" }
@@ -553,7 +634,7 @@ func (a *attemptAgent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, tas
 		Spec: sandbox.Spec{Image: a.agentImage, Network: sandbox.NetworkProxyOnly,
 			Env: map[string]string{"HOME": "/home/agent", "CODEX_HOME": "/home/agent/.codex"}},
 		Guard: sandbox.Guard{WorkspaceRoot: a.work, AllowedEnv: []string{"HOME", "CODEX_HOME"}, Secrets: []string{a.proxyCfg.Key}},
-		Store: a.storeDir, Parent: a.parent, Script: script, Log: a.log,
+		Store: a.storeDir, Parent: a.parent, Script: script, Skills: a.skills, Log: a.log,
 	}
 	change, err := builder.Run(ctx, nil, "", task)
 	a.log("Model requests forwarded by the proxy for this attempt: %d of at most %d", net.Forwarded(context.WithoutCancel(ctx)), a.proxyCfg.MaxRequests)

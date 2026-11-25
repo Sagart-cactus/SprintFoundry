@@ -83,6 +83,11 @@ type Evaluation struct {
 	RunSpecDigest  string // sha256:...
 	RunnerImage    string // 64 hex characters
 
+	// BuilderSkills is the digest (sha256:...) of the builder's frozen skill
+	// list. Empty for a builder without skills, whose statement does not
+	// name any.
+	BuilderSkills string
+
 	Repository string // for example "github.com/owner/repo"
 	Commit     string // full Git commit ID
 	Tree       string // full Git tree ID
@@ -116,6 +121,8 @@ func (e Evaluation) validate() error {
 		return fmt.Errorf("%w: digest kind %q", errInvalid, e.DigestKind)
 	case !sha256Ref.MatchString(e.CriteriaDigest), !sha256Ref.MatchString(e.SuiteDigest), !sha256Ref.MatchString(e.RunSpecDigest):
 		return fmt.Errorf("%w: criteria, suite and run spec digests must look like sha256:<64 hex>", errInvalid)
+	case e.BuilderSkills != "" && !sha256Ref.MatchString(e.BuilderSkills):
+		return fmt.Errorf("%w: the builder skills digest must look like sha256:<64 hex>", errInvalid)
 	case !hex64.MatchString(e.RunnerImage):
 		return fmt.Errorf("%w: runner image must be 64 hex characters", errInvalid)
 	case !gitObject.MatchString(e.Commit), !gitObject.MatchString(e.Tree):
@@ -221,12 +228,20 @@ func NewEvidence(e Evaluation) (Statement, error) {
 		{Name: "criteria", Digest: map[string]string{"sha256": strings.TrimPrefix(e.CriteriaDigest, "sha256:")}},
 		{Name: "check-suite", Digest: map[string]string{"sha256": strings.TrimPrefix(e.SuiteDigest, "sha256:")}},
 		{Name: "run-spec", Digest: map[string]string{"sha256": strings.TrimPrefix(e.RunSpecDigest, "sha256:")}},
+	}
+	// Only a builder with skills adds a descriptor, so a statement without
+	// skills stays byte for byte what it was before skills existed.
+	if e.BuilderSkills != "" {
+		pred.Configuration = append(pred.Configuration,
+			ResourceDescriptor{Name: "builder-skills", Digest: map[string]string{"sha256": strings.TrimPrefix(e.BuilderSkills, "sha256:")}})
+	}
+	pred.Configuration = append(pred.Configuration, []ResourceDescriptor{
 		{Name: "runner-image", Digest: map[string]string{"sha256": e.RunnerImage}},
 		{Name: "source-commit", Digest: map[string]string{"gitCommit": e.Commit},
 			Annotations: map[string]string{"repository": e.Repository}},
 		{Name: "source-tree", Digest: map[string]string{"gitTree": e.Tree}},
 		{Name: "run", URI: RunURI(e.RunID), Annotations: run},
-	}
+	}...)
 
 	raw, err := json.Marshal(pred)
 	if err != nil {

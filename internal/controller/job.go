@@ -78,6 +78,11 @@ type JobSettings struct {
 	// whatever secrets that CI has, so it is off by default.
 	AutoPublish bool
 
+	// SkillBlobs maps the Git blob ID of every file of the job's builder
+	// skills to its skill's name. A passing change that adds such a file
+	// goes to a person.
+	SkillBlobs map[string]string
+
 	Purpose     signer.Purpose
 	ImageName   string
 	DigestKind  evidence.DigestKind
@@ -180,6 +185,14 @@ func RunJob(ctx context.Context, d JobDeps, job postgres.Job, s JobSettings) (Re
 			if len(sensitive) > 0 {
 				return finish(NeedsOwner, fmt.Sprintf("the checks passed, but the change touches protected paths %q; nothing was pushed, and a person must review commit %s", sensitive, short(rec.Commit)))
 			}
+			// A skill reaches the code only when a person decides it should.
+			copied, err := skillCopies(ctx, d.StoreDir, job.Base, rec.Commit, s.SkillBlobs)
+			if err != nil {
+				return res, err
+			}
+			if len(copied) > 0 {
+				return finish(NeedsOwner, fmt.Sprintf("the checks passed, but the change adds files copied from the builder's skills %q; nothing was pushed, and a person must review commit %s", copied, short(rec.Commit)))
+			}
 			if !s.AutoPublish && !job.PublishApproved {
 				return finish(AwaitingPublish, fmt.Sprintf("the change passed on its exact image; pushing it runs the repository's CI on it, so a person approves that: sprintfoundry publish --job %s. Commit %s changes %q", job.ID, rec.Commit, changed))
 			}
@@ -271,7 +284,7 @@ func buildRound(ctx context.Context, d JobDeps, job postgres.Job, s JobSettings,
 		Base: job.Base, Commit: imported.Commit, Tree: imported.Tree,
 		Purpose: s.Purpose, ImageName: s.ImageName, DigestKind: s.DigestKind,
 		RunnerImage: s.RunnerImage, ReportURL: s.ReportURL, NameKey: s.NameKey, Labels: s.Labels,
-		Check: evidence.CheckBuilder, storeEvidenceLater: true,
+		Check: evidence.CheckBuilder, BuilderSkills: job.BuilderSkills, storeEvidenceLater: true,
 	})
 	if err != nil {
 		return rec, err

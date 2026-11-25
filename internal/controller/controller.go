@@ -330,6 +330,9 @@ type commitRequest struct {
 	NameKey            []byte
 	Labels             map[string]string
 	Check              evidence.CheckKind
+	// BuilderSkills is the digest of the builder's frozen skill list, empty
+	// for a builder without skills.
+	BuilderSkills string
 	// storeEvidenceLater leaves storing the evidence to the caller, which
 	// stores it together with the round's result.
 	storeEvidenceLater bool
@@ -383,7 +386,7 @@ func evaluateCommit(ctx context.Context, d Deps, in frozen, r commitRequest) (ro
 	}
 	statement, err := evidence.NewEvidence(evidence.Evaluation{
 		ImageName: r.ImageName, ImageDigest: round.Image, DigestKind: r.DigestKind,
-		CriteriaDigest: in.criteria, SuiteDigest: in.suiteDigest, RunSpecDigest: in.specDigest,
+		CriteriaDigest: in.criteria, SuiteDigest: in.suiteDigest, RunSpecDigest: in.specDigest, BuilderSkills: r.BuilderSkills,
 		RunnerImage: r.RunnerImage, Repository: r.Repository, Commit: r.Commit, Tree: r.Tree,
 		RunID: r.RunID, Purpose: r.Purpose, FinishedAt: d.Now(), ReportURL: r.ReportURL,
 		ReviewRequired: review, Report: eval.Report, NameKey: r.NameKey, Check: r.Check,
