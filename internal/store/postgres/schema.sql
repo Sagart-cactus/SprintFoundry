@@ -173,3 +173,21 @@ CREATE TABLE IF NOT EXISTS sf_spend (
     reserved        integer NOT NULL DEFAULT 0,
     PRIMARY KEY (repository, criteria_digest)
 );
+
+-- The digest of the issue text a job's criteria were drafted from. When set,
+-- the evaluation allowance and the request cap are keyed by it instead of by
+-- the criteria digest. The frozen skill lists of the two roles are digests of
+-- stored skill-list inputs; empty means none.
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS issue_digest text NOT NULL DEFAULT '';
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS builder_skills text NOT NULL DEFAULT '';
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS reviewer_skills text NOT NULL DEFAULT '';
+
+-- Registered skills. An empty repository means the whole organisation.
+CREATE TABLE IF NOT EXISTS sf_skills (
+    role       text        NOT NULL,
+    repository text        NOT NULL DEFAULT '',
+    name       text        NOT NULL,
+    digest     text        NOT NULL REFERENCES sf_inputs (digest),
+    added_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (role, repository, name)
+);
