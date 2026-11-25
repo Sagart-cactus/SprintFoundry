@@ -118,15 +118,21 @@ func TestCompareBaselineFlags(t *testing.T) {
 		}
 	}
 
-	t.Run("suite order, only checks with a baseline", func(t *testing.T) {
+	t.Run("suite order, every check", func(t *testing.T) {
 		r := Report{Checks: []CheckGrade{
 			{ID: "b", Criterion: "y", Outcome: Passed},
 			{ID: "none", Criterion: "z", Outcome: Passed},
 			{ID: "a", Criterion: "x", Outcome: Failed},
 		}}
 		out := CompareBaseline(r, map[string]Baseline{"a": BaselineFails, "b": BaselinePasses, "gone": BaselineFails})
-		if len(out) != 2 || out[0].ID != "b" || out[1].ID != "a" || out[0].Criterion != "y" {
-			t.Errorf("out = %+v", out)
+		if len(out) != 3 || out[0].ID != "b" || out[1].ID != "none" || out[2].ID != "a" || out[0].Criterion != "y" {
+			t.Fatalf("out = %+v", out)
+		}
+		if n := out[1]; n.Want != "" || n.Got != Passed || n.Flag != "no baseline expectation" {
+			t.Errorf("unmarked check = %+v", n)
+		}
+		if out[0].Flag != "" || out[2].Flag != "" {
+			t.Errorf("marked checks flagged: %+v", out)
 		}
 	})
 }

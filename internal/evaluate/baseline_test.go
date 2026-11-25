@@ -52,12 +52,12 @@ func TestBaselineAgainstTheDemoBase(t *testing.T) {
 
 	right := flags(map[string]checks.Baseline{"export-owner": checks.BaselineFails, "page-still-works": checks.BaselinePasses})
 	for id, flag := range right {
-		if flag != "" {
+		if (id == "export-owner" || id == "page-still-works") && flag != "" {
 			t.Errorf("%s flagged %q, want no flag; report %+v", id, flag, report.Checks)
 		}
 	}
-	if len(right) != 2 {
-		t.Fatalf("compared %d checks, want 2", len(right))
+	if len(right) != len(w.suite.Checks) {
+		t.Fatalf("compared %d checks, want %d", len(right), len(w.suite.Checks))
 	}
 
 	wrong := flags(map[string]checks.Baseline{"export-owner": checks.BaselinePasses, "page-still-works": checks.BaselineFails})

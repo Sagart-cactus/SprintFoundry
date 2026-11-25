@@ -124,18 +124,18 @@ type BaselineResult struct {
 	Flag string
 }
 
-// CompareBaseline lists, in suite order, each check of r that has a
-// baseline, with a flag where it behaved unexpectedly. An inconclusive check
-// is always flagged.
+// CompareBaseline lists every check of r in suite order, so a person sees
+// them all. A check without a baseline has an empty Want and the flag "no
+// baseline expectation". Otherwise the flag is set where the check behaved
+// unexpectedly, and an inconclusive check is always flagged.
 func CompareBaseline(r Report, want map[string]Baseline) []BaselineResult {
 	var out []BaselineResult
 	for _, g := range r.Checks {
 		w, ok := want[g.ID]
-		if !ok {
-			continue
-		}
 		res := BaselineResult{ID: g.ID, Criterion: g.Criterion, Want: w, Got: g.Outcome}
 		switch {
+		case !ok:
+			res.Flag = "no baseline expectation"
 		case g.Outcome == Inconclusive:
 			res.Flag = "inconclusive on the unchanged application"
 		case w == BaselineFails && g.Outcome == Passed:
