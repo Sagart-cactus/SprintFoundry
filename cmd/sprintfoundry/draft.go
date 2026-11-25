@@ -444,23 +444,34 @@ func digestOf(v any) string {
 	return postgres.Digest(b)
 }
 
-// draftDigest is the approval digest of a draft. It covers the issue text,
-// the notes, the suite, the run spec, both skill lists and the base commit;
-// the notes and the issue text together also fix the criteria.
+// draftDigest is the approval digest of a draft. It covers the repository,
+// the issue, the issue text, the notes, the suite, the run spec, both skill
+// lists, the base branch and the base commit; the notes and the issue text
+// together also fix the criteria. A GitHub issue is named by its number, a
+// Linear issue by Linear's own ID, which stays the same when its identifier
+// changes.
 func draftDigest(d postgres.Draft) string {
 	notes := ""
 	if d.Interface != "" {
 		notes = postgres.Digest([]byte(d.Interface))
 	}
+	issue := d.IssueRef
+	if d.Source == postgres.SourceLinear {
+		issue = d.IssueUID
+	}
 	return digestOf(struct {
+		Repository     string `json:"repository"`
+		Source         string `json:"source"`
+		Issue          string `json:"issue"`
 		IssueDigest    string `json:"issue_digest"`
 		Interface      string `json:"interface"`
 		Suite          string `json:"suite"`
 		RunSpec        string `json:"runspec"`
 		BuilderSkills  string `json:"builder_skills"`
 		ReviewerSkills string `json:"reviewer_skills"`
+		BaseBranch     string `json:"base_branch"`
 		Base           string `json:"base"`
-	}{d.IssueDigest, notes, d.SuiteDigest, d.RunSpecDigest, d.BuilderSkills, d.ReviewerSkills, d.Base})
+	}{d.Repository, d.Source, issue, d.IssueDigest, notes, d.SuiteDigest, d.RunSpecDigest, d.BuilderSkills, d.ReviewerSkills, d.BaseBranch, d.Base})
 }
 
 // handWrittenDigest is the approval digest of a suite written by hand. It
@@ -663,7 +674,7 @@ func (a *approval) showDraft(ctx context.Context, b draftBase, image string, sui
 		return 0, err
 	}
 
-	d := postgres.Draft{Repository: a.repository, Source: a.issue.source, IssueRef: a.issue.ref(), IssueDigest: a.issueDigest,
+	d := postgres.Draft{Repository: a.repository, Source: a.issue.source, IssueRef: a.issue.ref(), IssueUID: a.issue.uid, IssueDigest: a.issueDigest,
 		Base: b.commit, BaseBranch: b.branch, SuiteDigest: suite.Digest(), RunSpecDigest: parsed.Spec().Digest(), Interface: notes, Rationale: rationale,
 		BuilderSkills: b.builderSkills, ReviewerSkills: b.reviewerSkills, Baseline: shown}
 	if d.CriteriaDigest, err = a.env.store.PutInput(ctx, "criteria", criteria); err != nil {
@@ -761,7 +772,8 @@ func (a *approval) writeDraftScreen(d postgres.Draft, results []checks.BaselineR
 }
 
 // storedDraft reads the draft stored under digest and checks it is this
-// issue's, for its text as it is now.
+// issue's, for its text as it is now. A Linear issue is matched by Linear's
+// own ID, so a draft stays approvable when the issue's identifier changes.
 func (a *approval) storedDraft(ctx context.Context, digest string) (postgres.Draft, error) {
 	d, err := a.env.store.GetDraft(ctx, digest)
 	if errors.Is(err, postgres.ErrNotFound) {
@@ -770,7 +782,11 @@ func (a *approval) storedDraft(ctx context.Context, digest string) (postgres.Dra
 	if err != nil {
 		return d, err
 	}
-	if d.Repository != a.repository || d.Source != a.issue.source || d.IssueRef != a.issue.ref() {
+	sameIssue := d.IssueRef == a.issue.ref()
+	if a.issue.source == postgres.SourceLinear {
+		sameIssue = d.IssueUID == a.issue.uid
+	}
+	if d.Repository != a.repository || d.Source != a.issue.source || !sameIssue {
 		return d, fmt.Errorf("draft %s is for issue %s in %s, not issue %s in %s",
 			digest, d.IssueRef, strings.TrimPrefix(d.Repository, "github.com/"), a.issue.ref(), a.repo)
 	}

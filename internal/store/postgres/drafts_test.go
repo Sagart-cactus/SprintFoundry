@@ -11,8 +11,8 @@ import (
 )
 
 // A draft is read back as it was stored, by its digest. Storing the same
-// digest again keeps the frozen fields and takes the newest baseline and
-// rationale, which no approval depends on.
+// digest again replaces the row with the newest draft, so no field of an
+// earlier one, such as its branch, is kept beside the newest.
 func TestDraftRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := open(t, freshURL(t))
@@ -29,7 +29,7 @@ func TestDraftRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := postgres.Draft{
-		Digest: "sha256:d1", Repository: "github.com/o/r", Source: postgres.SourceLinear, IssueRef: "ENG-7",
+		Digest: "sha256:d1", Repository: "github.com/o/r", Source: postgres.SourceLinear, IssueRef: "ENG-7", IssueUID: "lin-uid-7",
 		IssueDigest: "sha256:i1", Base: "0123456789abcdef0123456789abcdef01234567", BaseBranch: "main",
 		CriteriaDigest: criteria, SuiteDigest: suite, RunSpecDigest: spec,
 		Interface: "The export is served at `GET /invoices/export.csv`.", Rationale: "I looked at /invoices.",
@@ -60,7 +60,7 @@ func TestDraftRoundTrip(t *testing.T) {
 
 	again := want
 	again.Rationale, again.Baseline = "A second look.", json.RawMessage(`[]`)
-	again.Base = "ffffffffffffffffffffffffffffffffffffffff"
+	again.IssueRef, again.BaseBranch = "OPS-7", "release"
 	if err := s.PutDraft(ctx, again); err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +68,12 @@ func TestDraftRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Rationale != "A second look." || string(got.Baseline) != "[]" || got.Base != want.Base {
-		t.Errorf("stored again: rationale %q, baseline %s, base %s", got.Rationale, got.Baseline, got.Base)
+	if string(got.Baseline) != "[]" {
+		t.Errorf("stored again: baseline %s", got.Baseline)
+	}
+	got.CreatedAt, got.Baseline, again.Baseline = again.CreatedAt, nil, nil
+	if !reflect.DeepEqual(got, again) {
+		t.Errorf("stored again\n%+v\nwant\n%+v", got, again)
 	}
 
 	if _, err := s.GetDraft(ctx, "sha256:none"); !errors.Is(err, postgres.ErrNotFound) {

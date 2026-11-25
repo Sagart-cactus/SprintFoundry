@@ -34,9 +34,14 @@ type fakeRemote struct {
 	issueBody string
 	head      string
 	fetched   []string
+	// linear is the Linear issue any --linear identifier reads.
+	linear approvedIssue
 }
 
-func (f *fakeRemote) issue(_ context.Context, _ string, number int, _ string) (approvedIssue, error) {
+func (f *fakeRemote) issue(_ context.Context, _ string, number int, linearKey string) (approvedIssue, error) {
+	if linearKey != "" {
+		return f.linear, nil
+	}
 	return approvedIssue{source: postgres.SourceGitHub, number: number, title: "Export invoices", body: f.issueBody, open: true}, nil
 }
 
@@ -708,5 +713,101 @@ func TestDraftYAMLRoundTrips(t *testing.T) {
 		if gotWants[id] != b {
 			t.Errorf("%s: %s, want %s", id, gotWants[id], b)
 		}
+	}
+}
+
+// The approval digest covers the base branch: the same commit on another
+// target branch is another draft, and the job is built on the branch its
+// screen showed.
+func TestADraftIsBoundToItsBranch(t *testing.T) {
+	w := useApproveWorld(t)
+	base := []string{"--repo", "o/r", "--issue", "12", "--runspec", demoRunSpec()}
+	code, out, errs := runApprove(base...)
+	if code != 3 || !strings.Contains(out, "(branch main)") {
+		t.Fatalf("draft on main: exit %d\n%s\n%s", code, out, errs)
+	}
+	onMain := shownDigest(t, out)
+
+	ctx := context.Background()
+	other, err := w.store.PutInput(ctx, "criteria", []byte("registered criteria"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.store.Register(ctx, postgres.Registration{Repository: "github.com/o/r", Branch: "release",
+		CriteriaDigest: other, SuiteDigest: other, RunSpecDigest: other}); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = runApprove(base...)
+	if code != 3 || !strings.Contains(out, "(branch release)") {
+		t.Fatalf("draft on release: exit %d\n%s\n%s", code, out, errs)
+	}
+	onRelease := shownDigest(t, out)
+	if onRelease == onMain {
+		t.Fatalf("drafts of one commit on two branches share digest %s", onMain)
+	}
+	for digest, branch := range map[string]string{onMain: "main", onRelease: "release"} {
+		d, err := w.store.GetDraft(ctx, digest)
+		if err != nil || d.BaseBranch != branch {
+			t.Errorf("draft %s: branch %q, %v; want %q", digest, d.BaseBranch, err, branch)
+		}
+	}
+	if code, out, errs := runApprove(append(base, "--digest", onRelease)...); code != 0 {
+		t.Fatalf("approve: exit %d\n%s\n%s", code, out, errs)
+	}
+	if jobs := w.jobs(t); len(jobs) != 1 || jobs[0].BaseBranch != "release" || jobs[0].Base != headA {
+		t.Errorf("jobs %+v, want one on release at %s", jobs, headA)
+	}
+}
+
+// Two issues with the same text on the same base each get their own draft:
+// one issue's approve command never finds the other's draft.
+func TestIssuesWithTheSameTextHaveTheirOwnDrafts(t *testing.T) {
+	w := useApproveWorld(t)
+	digests := map[string]string{}
+	for _, issue := range []string{"12", "13"} {
+		code, out, errs := runApprove("--repo", "o/r", "--issue", issue, "--runspec", demoRunSpec())
+		if code != 3 {
+			t.Fatalf("issue %s: exit %d\n%s\n%s", issue, code, out, errs)
+		}
+		digests[issue] = shownDigest(t, out)
+	}
+	if digests["12"] == digests["13"] {
+		t.Fatalf("both issues share draft %s", digests["12"])
+	}
+	for _, issue := range []string{"12", "13"} {
+		if code, out, errs := runApprove("--repo", "o/r", "--issue", issue, "--runspec", demoRunSpec(), "--digest", digests[issue]); code != 0 {
+			t.Fatalf("approve issue %s: exit %d\n%s\n%s", issue, code, out, errs)
+		}
+	}
+	if jobs := w.jobs(t); len(jobs) != 2 {
+		t.Errorf("jobs %+v, want one per issue", jobs)
+	}
+}
+
+// A Linear issue is named by Linear's own ID: a draft stays approvable when
+// the issue's identifier changes between the two calls, and an issue that
+// only took over the identifier cannot approve it.
+func TestALinearDraftSurvivesANewIdentifier(t *testing.T) {
+	w := useApproveWorld(t)
+	w.remote.linear = approvedIssue{source: postgres.SourceLinear, key: "ENG-7", uid: "lin-uid-7", title: "Export invoices",
+		body: "As an owner I can export my invoices as CSV.", open: true}
+	code, out, errs := runApprove("--repo", "o/r", "--linear", "ENG-7", "--runspec", demoRunSpec())
+	if code != 3 {
+		t.Fatalf("draft: exit %d\n%s\n%s", code, out, errs)
+	}
+	digest := shownDigest(t, out)
+
+	w.remote.linear.uid = "lin-uid-other"
+	if code, out, errs := runApprove("--repo", "o/r", "--linear", "ENG-7", "--runspec", demoRunSpec(), "--digest", digest); code != 1 || !strings.Contains(errs, "is for issue ENG-7") {
+		t.Fatalf("another issue with the identifier: exit %d\n%s\n%s", code, out, errs)
+	}
+
+	w.remote.linear.uid, w.remote.linear.key = "lin-uid-7", "OPS-7"
+	if code, out, errs := runApprove("--repo", "o/r", "--linear", "OPS-7", "--runspec", demoRunSpec(), "--digest", digest); code != 0 {
+		t.Fatalf("approve under the new identifier: exit %d\n%s\n%s", code, out, errs)
+	}
+	jobs := w.jobs(t)
+	if len(jobs) != 1 || jobs[0].IssueKey != "OPS-7" || jobs[0].IssueUID != "lin-uid-7" || !strings.HasPrefix(jobs[0].ID, "job-ops-7-") {
+		t.Errorf("jobs %+v", jobs)
 	}
 }

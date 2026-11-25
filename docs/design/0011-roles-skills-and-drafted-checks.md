@@ -108,7 +108,7 @@ Checks on registration: the `SKILL.md` front matter is valid; names are unique p
 - every drafted check with its criterion, its baseline expectation and the baseline result,
 - the reviewer's rationale,
 - the skills each role will get, by name and digest,
-- one digest covering issue text, notes, suite, skill lists and base commit, and the command that approves exactly that.
+- one digest covering the repository, the issue, issue text, notes, suite, run spec, skill lists, base branch and base commit, and the command that approves exactly that.
 
 **What the person can do.**
 
@@ -145,6 +145,7 @@ A draft is stored by its digest when it is shown, so the second `approve` call a
 - **A skill is a folder with no Git data.** A skill that holds a `.git` entry is refused, because a nested repository could carry history the operator never looked at.
 - **A skill that holds a key or token is refused** at registration, whichever role it is for.
 - **Skills are checked for secrets again where the secrets are known.** `skills add` can only check the secrets its own shell has; it names each one it could not check (a key that is not set, or no `gh` login) and registers the skill. `serve` checks the job's builder skills against the model key the proxy uses, its `gh` token and the Linear key (trimmed) when set, before the builder starts; a match sends the job to a person. `approve` checks the reviewer skills against the same secrets before a draft reserves requests or builds anything; a match stops the draft. Every message names the kind of secret, never its value.
+- **The approval digest names the issue and the branch.** It covers the repository, the issue (a GitHub issue by its number, a Linear issue by Linear's own ID) and the target branch, besides the text, notes, suite, run spec, skill lists and base commit. Two issues with the same text, or one commit on two branches, are then different drafts, and a stored draft always holds the branch its screen showed: storing a digest again replaces the whole row. The second call finds the draft by its digest and accepts a Linear issue whose identifier changed since, when its Linear ID is the same.
 - **A build may not use a cache mount.** `RUN --mount=type=cache` keeps its files from one build for the next in the container runtime's storage, which every build shares. A candidate's build could then plant files that the build of the unchanged application picks up, so the preview the reviewer explores and the baseline run would test the candidate's files, not the base; one candidate could also reach another. Builds already run without network, so a cache only saves time. The Dockerfile check refuses a cache mount in every build and says why; bind mounts from earlier stages of the same build and tmpfs mounts stay allowed.
 
 ## Consequences

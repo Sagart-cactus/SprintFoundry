@@ -217,3 +217,6 @@ CREATE TABLE IF NOT EXISTS sf_drafts (
 -- The run spec a draft was made and run against. A job approved from the
 -- draft uses it, so its checks were baselined under the spec they run under.
 ALTER TABLE sf_drafts ADD COLUMN IF NOT EXISTS runspec_digest text NOT NULL DEFAULT '';
+-- Linear's own ID for the issue of a draft, which stays the same when the
+-- issue's identifier changes; empty for a GitHub issue.
+ALTER TABLE sf_drafts ADD COLUMN IF NOT EXISTS issue_uid text NOT NULL DEFAULT '';
