@@ -18,9 +18,13 @@ type SkillSource interface {
 	SkillArchive(ctx context.Context, digest string) (skills.Skill, error)
 }
 
+// emptyBlob is the Git blob ID of an empty file. An empty file carries
+// nothing from a skill, so adding one is never a copy.
+const emptyBlob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
 // LoadSkills reads the skills of a frozen skill list, and the Git blob ID of
-// every file in them, mapped to the name of its skill. An empty digest is a
-// job without skills: nothing is loaded.
+// every non-empty file in them, mapped to the name of its skill. An empty
+// digest is a job without skills: nothing is loaded.
 func LoadSkills(ctx context.Context, s SkillSource, digest string) ([]skills.Skill, map[string]string, error) {
 	if digest == "" {
 		return nil, nil, nil
@@ -44,7 +48,9 @@ func LoadSkills(ctx context.Context, s SkillSource, digest string) ([]skills.Ski
 			return nil, nil, fmt.Errorf("controller: skill %s: %w", ref.Name, err)
 		}
 		for _, id := range ids {
-			blobs[id] = sk.Name
+			if id != emptyBlob {
+				blobs[id] = sk.Name
+			}
 		}
 		loaded = append(loaded, sk)
 	}
