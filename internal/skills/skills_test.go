@@ -81,7 +81,7 @@ func TestLoadRefuses(t *testing.T) {
 			}
 		},
 		"file over 5 MB": func(t *testing.T, dir string) {
-			write(t, dir, "big.bin", make([]byte, 5*1024*1024+1))
+			write(t, dir, "big.bin", binary(5*1024*1024+1))
 		},
 		"51 files": func(t *testing.T, dir string) {
 			fillFiles(t, dir, 51)
@@ -105,6 +105,15 @@ func TestLoadRefuses(t *testing.T) {
 		},
 		"NUL byte beside a hidden character in a txt": func(t *testing.T, dir string) {
 			write(t, dir, "notes.txt", []byte("a\x00b\u200bc"))
+		},
+		"NUL and hidden character in valid UTF-8": func(t *testing.T, dir string) {
+			write(t, dir, "blob.dat", []byte("a\x00b\u202ec"))
+		},
+		"txt with invalid UTF-8": func(t *testing.T, dir string) {
+			write(t, dir, "notes.txt", []byte{'a', 0xff, 'b'})
+		},
+		"upper-case extension with invalid UTF-8": func(t *testing.T, dir string) {
+			write(t, dir, "NOTES.YAML", []byte{'a', 0xff, 'b'})
 		},
 		"NUL byte in a md file": func(t *testing.T, dir string) {
 			write(t, dir, "notes.md", []byte("a\x00b"))
@@ -228,11 +237,11 @@ func TestLoadSizeLimit(t *testing.T) {
 	const limit = 5 * 1024 * 1024
 	dir := t.TempDir()
 	write(t, dir, "SKILL.md", []byte(goodMD))
-	write(t, dir, "big.bin", make([]byte, limit-len(goodMD)))
+	write(t, dir, "big.bin", binary(limit-len(goodMD)))
 	if _, err := Load(dir); err != nil {
 		t.Fatalf("exactly 5 MiB: %v", err)
 	}
-	write(t, dir, "big.bin", make([]byte, limit-len(goodMD)+1))
+	write(t, dir, "big.bin", binary(limit-len(goodMD)+1))
 	if _, err := Load(dir); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("5 MiB + 1: got %v", err)
 	}
@@ -295,7 +304,7 @@ func TestFromArchiveRefuses(t *testing.T) {
 		"folder not the name": {{name: "wrong/SKILL.md", body: goodMD}},
 		".git entry":          {md, {name: "code-review/.git/config", body: "x"}},
 		"51 files":            many,
-		"oversize entry":      {md, {name: "code-review/big.bin", body: strings.Repeat("\x00", 5*1024*1024)}},
+		"oversize entry":      {md, {name: "code-review/big.bin", body: string(binary(5 * 1024 * 1024))}},
 		"duplicate path":      {md, {name: "code-review/a", body: "1"}, {name: "code-review/a", body: "2"}},
 		"duplicate SKILL.md":  {md, {name: "code-review/SKILL.md", body: "---\nname: code-review\ndescription: other\n---\n"}},
 		"hidden character":    {{name: "code-review/SKILL.md", body: goodMD + "\u202e"}},
@@ -348,5 +357,23 @@ func TestArchiveIsCanonical(t *testing.T) {
 	}
 	if modes["code-review/SKILL.md"] != 0o644 || modes["code-review/notes/checklist.md"] != 0o755 {
 		t.Fatalf("modes %v", modes)
+	}
+}
+
+// binary returns n bytes that are not valid UTF-8, so the file is binary.
+func binary(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = 0xff
+	}
+	return b
+}
+
+func TestLoadAcceptsBinaryFiles(t *testing.T) {
+	dir := goodDir(t)
+	// A PNG-like header, then bytes that decode to U+200B.
+	write(t, dir, "icon.png", []byte{0x89, 'P', 'N', 'G', 0x00, 0xe2, 0x80, 0x8b, 0xff})
+	if _, err := Load(dir); err != nil {
+		t.Fatal(err)
 	}
 }

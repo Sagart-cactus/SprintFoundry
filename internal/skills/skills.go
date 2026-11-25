@@ -237,23 +237,15 @@ func build(files []file) (Skill, error) {
 		if err := checkName(f.path); err != nil {
 			return Skill{}, err
 		}
-		// The hidden-character scan decodes every file and skips NUL and
-		// bytes that are not UTF-8, so a NUL byte or a binary tail cannot hide
-		// text the agent reads.
-		for b := f.data; len(b) > 0; {
-			r, n := utf8.DecodeRune(b)
-			if r == utf8.RuneError && n == 1 {
-				b = b[1:]
-				continue
+		if isText(f) {
+			if !utf8.Valid(f.data) || bytes.IndexByte(f.data, 0) >= 0 {
+				return Skill{}, invalid("%s is not valid text", f.path)
 			}
-			if r != 0 && textsafe.Hidden(r) {
-				return Skill{}, invalid("%s holds the hidden character U+%04X", f.path, r)
+			for _, r := range string(f.data) {
+				if textsafe.Hidden(r) {
+					return Skill{}, invalid("%s holds the hidden character U+%04X", f.path, r)
+				}
 			}
-			b = b[n:]
-		}
-		isText := utf8.Valid(f.data) && !bytes.Contains(f.data, []byte{0})
-		if !isText && (f.path == manifest || strings.HasSuffix(f.path, ".md")) {
-			return Skill{}, invalid("%s is not valid text", f.path)
 		}
 		if f.path == manifest {
 			skillMD = f.data
@@ -293,6 +285,20 @@ func build(files []file) (Skill, error) {
 	}
 	archive := buf.Bytes()
 	return Skill{Name: name, Description: description, Archive: archive, Digest: digest(archive)}, nil
+}
+
+var textExtensions = map[string]bool{
+	".md": true, ".txt": true, ".yaml": true, ".yml": true, ".json": true,
+	".toml": true, ".sh": true, ".bash": true, ".py": true, ".js": true,
+	".ts": true, ".go": true, ".rb": true, ".sql": true, ".csv": true,
+	".html": true, ".css": true, ".xml": true,
+}
+
+// isText says whether a file must pass the text rules: it is valid UTF-8
+// (a NUL byte does not change that), or it has a text extension. Any other
+// file is binary, which gets no character scan.
+func isText(f file) bool {
+	return utf8.Valid(f.data) || textExtensions[strings.ToLower(path.Ext(f.path))]
 }
 
 // checkName keeps names to printable ASCII that USTAR can hold unchanged,
