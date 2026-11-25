@@ -117,6 +117,13 @@ func Check(content []byte, allowedBases []string) error {
 			}
 		case "RUN":
 			for _, f := range flags {
+				// The builder removes quotes and backslashes from a flag
+				// before it reads it, so --mount="type=cache,..." is a cache
+				// mount. This check does not apply those rules: it refuses
+				// any flag that holds one, rather than read it differently.
+				if strings.ContainsAny(f, "\"'\\") {
+					return refuse(start, "RUN flag %s holds a quote or a backslash, which this check does not read the way the builder does", f)
+				}
 				switch {
 				case strings.HasPrefix(f, "--network="):
 					if v := strings.TrimPrefix(f, "--network="); v != "none" && v != "default" {
@@ -159,16 +166,25 @@ func isEarlierStage(ref string, stages map[string]bool, stageCount int) bool {
 }
 
 func checkMount(spec string, stages map[string]bool, stageCount int) error {
-	kind := "bind"
+	// A mount this check cannot read is refused, never taken for a bind
+	// mount: no quotes or backslashes, and exactly one type key.
+	if strings.ContainsAny(spec, "\"'\\") {
+		return fmt.Errorf("mount %q holds a quote or a backslash, which this check does not read the way the builder does", spec)
+	}
+	kind, types := "", 0
 	from := ""
 	for _, part := range strings.Split(spec, ",") {
 		key, value, _ := strings.Cut(part, "=")
 		switch strings.ToLower(key) {
 		case "type":
 			kind = strings.ToLower(value)
+			types++
 		case "from":
 			from = value
 		}
+	}
+	if types != 1 {
+		return fmt.Errorf("mount %q must name its type once, as type=bind or type=tmpfs", spec)
 	}
 	// A cache mount keeps its files between builds, so one build's files
 	// would reach another: a candidate's into the unchanged application the
