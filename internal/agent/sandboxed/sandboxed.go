@@ -14,7 +14,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -26,6 +28,7 @@ import (
 	"github.com/sagart-cactus/sprintfoundry/internal/agent"
 	"github.com/sagart-cactus/sprintfoundry/internal/gitimport"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 )
 
 // Agent runs one command-line agent in a sandbox per round.
@@ -44,6 +47,9 @@ type Agent struct {
 	// /workspace/repo, with the task at /sf/task.md. It must not need to
 	// write anywhere but /workspace and /home/agent.
 	Script string
+	// Skills are the role's skills. They are copied into the sandbox's home
+	// directory, outside the checkout, so they never become part of the patch.
+	Skills []skills.Skill
 	// Timeout bounds one round. Zero means 30 minutes.
 	Timeout time.Duration
 	// Log, when set, receives the tail of the agent's own output after each
@@ -113,6 +119,18 @@ func (a *Agent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, task agent
 		"if [ -s /sf/previous.patch ]; then git apply --binary /sf/previous.patch; fi"
 	if res, err := sh(setup); err != nil || res.ExitCode != 0 {
 		return agent.Change{}, fmt.Errorf("sandboxed: prepare the repository: %v: %s", err, tail(append(res.Stdout, res.Stderr...), 400))
+	}
+
+	// The skills go in the home directory, after the repository is ready,
+	// so nothing of them can be in the checkout.
+	if len(a.Skills) > 0 {
+		in, err := SkillsTar(a.Skills)
+		if err != nil {
+			return agent.Change{}, err
+		}
+		if err := a.Sandbox.CopyIn(ctx, id, SkillsHome, in); err != nil {
+			return agent.Change{}, fmt.Errorf("sandboxed: copy the skills: %w", err)
+		}
 	}
 
 	// The agent may write without end. Keep only the last part of it.
@@ -234,6 +252,88 @@ func ParseDescription(raw []byte) (title, body string) {
 	first, rest, _ := strings.Cut(text, "\n")
 	title = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(first), "#"))
 	return title, strings.Trim(rest, "\n")
+}
+
+// SkillsHome is the sandbox's home directory, where the agent looks for
+// skills. Both builder and test specs set HOME to it.
+const SkillsHome = "/home/agent"
+
+// skillRoots are the directories under the home where agents look for
+// skills: the shared one and Codex's own.
+var skillRoots = []string{".agents/skills", ".codex/skills"}
+
+// SkillsTar builds one tar with every skill under each of skillRoots.
+// Directories are explicit and mode 0755; files keep the archive's mode.
+// The owner is root: the extracting user cannot give files away, so as the
+// agent image's non-root user the files end up its own, and as root they stay
+// root's, which is readable and listable by everyone and not writable by the
+// agent. Entries that are not files or directories, or that leave the skill's
+// folder, are refused.
+func SkillsTar(sk []skills.Skill) (*bytes.Buffer, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	made := map[string]bool{}
+	dir := func(name string) error {
+		if made[name] {
+			return nil
+		}
+		made[name] = true
+		return tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: name + "/", Mode: 0o755})
+	}
+	dirs := func(name string) error { // name and every directory above it
+		parts := strings.Split(name, "/")
+		for i := range parts {
+			if err := dir(strings.Join(parts[:i+1], "/")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, s := range sk {
+		if s.Name == "" || s.Name != path.Base(s.Name) || s.Name == "." || s.Name == ".." {
+			return nil, fmt.Errorf("sandboxed: skill name %q is not a folder name", s.Name)
+		}
+		for _, root := range skillRoots {
+			tr := tar.NewReader(bytes.NewReader(s.Archive))
+			for {
+				h, err := tr.Next()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return nil, fmt.Errorf("sandboxed: read skill %s: %w", s.Name, err)
+				}
+				clean := path.Clean(strings.TrimSuffix(h.Name, "/"))
+				if clean != s.Name && !strings.HasPrefix(clean, s.Name+"/") {
+					return nil, fmt.Errorf("sandboxed: skill %s has an entry %q outside its folder", s.Name, h.Name)
+				}
+				target := root + "/" + clean
+				switch h.Typeflag {
+				case tar.TypeDir:
+					err = dirs(target)
+				case tar.TypeReg:
+					if err = dirs(path.Dir(target)); err == nil {
+						mode := int64(0o644)
+						if h.Mode&0o111 != 0 {
+							mode = 0o755
+						}
+						if err = tw.WriteHeader(&tar.Header{Name: target, Mode: mode, Size: h.Size}); err == nil {
+							_, err = io.Copy(tw, tr)
+						}
+					}
+				default:
+					return nil, fmt.Errorf("sandboxed: skill %s entry %q is not a file or a directory", s.Name, h.Name)
+				}
+				if err != nil {
+					return nil, fmt.Errorf("sandboxed: pack skill %s: %w", s.Name, err)
+				}
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return &buf, nil
 }
 
 func tarOf(files map[string][]byte) *bytes.Buffer {

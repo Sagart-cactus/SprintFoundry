@@ -1,6 +1,8 @@
 package sandboxed
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"github.com/sagart-cactus/sprintfoundry/internal/gitimport"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox/containerbox"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 )
 
 const gitImage = "docker.io/alpine/git@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
@@ -264,6 +267,107 @@ func TestParseDescription(t *testing.T) {
 		title, body := ParseDescription([]byte(raw))
 		if title != want[0] || body != want[1] {
 			t.Errorf("ParseDescription(%q) = %q, %q; want %q, %q", raw, title, body, want[0], want[1])
+		}
+	}
+}
+
+// A role's skills sit in the sandbox's home, where the agent finds them, and
+// never in the checkout, so they never become part of the patch.
+func TestSkillsAreInTheHomeAndNeverInThePatch(t *testing.T) {
+	const marker = "SKILL-BODY-MARKER-4711"
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "demo", "ref"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	text := "---\nname: demo\ndescription: A demo skill.\n---\n" + marker + "\n"
+	for name, body := range map[string]string{"SKILL.md": text, "ref/notes.md": "notes\n"} {
+		if err := os.WriteFile(filepath.Join(dir, "demo", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sk, err := skills.Load(filepath.Join(dir, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `set -e
+for root in .agents .codex; do
+  test -f /home/agent/$root/skills/demo/SKILL.md
+  test -f /home/agent/$root/skills/demo/ref/notes.md
+  grep -q ` + marker + ` /home/agent/$root/skills/demo/SKILL.md
+done
+! test -e .agents && ! test -e .codex
+echo "ROUND = 1" >> app.py`
+	w := newWorld(t, script)
+	w.agent.Skills = []skills.Skill{sk}
+	c, err := w.agent.Run(w.ctx, nil, "", agent.Task{Criteria: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{".agents", ".codex", "SKILL.md", marker, "notes.md"} {
+		if strings.Contains(string(c.Patch), leak) {
+			t.Errorf("the patch mentions %q:\n%s", leak, c.Patch)
+		}
+	}
+}
+
+func TestSkillsTarShapeAndRefusals(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "demo", "ref"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo", "SKILL.md"), []byte("---\nname: demo\ndescription: d.\n---\nx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo", "ref", "run.sh"), []byte("echo\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := skills.Load(filepath.Join(dir, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := SkillsTar([]skills.Skill{sk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	tr := tar.NewReader(buf)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if h.Typeflag == tar.TypeDir && h.Mode != 0o755 {
+			t.Errorf("directory %s has mode %o", h.Name, h.Mode)
+		}
+		if h.Uid != 0 || h.Gid != 0 {
+			t.Errorf("%s has owner %d:%d", h.Name, h.Uid, h.Gid)
+		}
+		got[h.Name] = h.Mode
+	}
+	for _, root := range []string{".agents", ".codex"} {
+		for _, d := range []string{root + "/", root + "/skills/", root + "/skills/demo/", root + "/skills/demo/ref/"} {
+			if m, ok := got[d]; !ok || m != 0o755 {
+				t.Errorf("directory %s: present %v, mode %o", d, ok, m)
+			}
+		}
+		if got[root+"/skills/demo/SKILL.md"] != 0o644 || got[root+"/skills/demo/ref/run.sh"] != 0o755 {
+			t.Errorf("file modes under %s: %v", root, got)
+		}
+	}
+
+	// An entry that escapes the skill folder, or is not a file or a
+	// directory, is refused.
+	for name, hdr := range map[string]tar.Header{
+		"escape":  {Name: "demo/../../evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		"symlink": {Name: "demo/x", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		"outside": {Name: "other/x", Typeflag: tar.TypeReg, Mode: 0o644},
+	} {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		_ = tw.WriteHeader(&hdr)
+		_ = tw.Close()
+		if _, err := SkillsTar([]skills.Skill{{Name: "demo", Archive: b.Bytes()}}); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }
