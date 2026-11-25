@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,6 +191,48 @@ func TestDraftRefusesAnUnsafeSpecOrPreviewURL(t *testing.T) {
 		task.PreviewURL = url
 		if _, err := a.Draft(context.Background(), task); err == nil || !strings.Contains(err.Error(), "preview URL") {
 			t.Errorf("preview URL %q: err = %v", url, err)
+		}
+	}
+}
+
+// recorder is a sandbox that records every call and does nothing.
+type recorder struct{ calls []string }
+
+func (r *recorder) Create(context.Context, sandbox.Validated) (string, error) {
+	r.calls = append(r.calls, "Create")
+	return "sf-sbx-fake", nil
+}
+func (r *recorder) Exec(context.Context, string, sandbox.Command) (sandbox.Result, error) {
+	r.calls = append(r.calls, "Exec")
+	return sandbox.Result{}, nil
+}
+func (r *recorder) CopyIn(context.Context, string, string, io.Reader) error {
+	r.calls = append(r.calls, "CopyIn")
+	return nil
+}
+func (r *recorder) CopyOut(context.Context, string, string) (io.ReadCloser, error) {
+	r.calls = append(r.calls, "CopyOut")
+	return io.NopCloser(strings.NewReader("")), nil
+}
+func (r *recorder) Destroy(context.Context, string) error {
+	r.calls = append(r.calls, "Destroy")
+	return nil
+}
+
+// The reviewer reaches nothing but the proxy and the preview: any other
+// network is refused before the sandbox is touched.
+func TestDraftRefusesANetworkThatIsNotProxyOnly(t *testing.T) {
+	for _, network := range []sandbox.Network{sandbox.NetworkNone, "", "host", "bridge"} {
+		rec := &recorder{}
+		a := &Agent{Sandbox: rec, Script: "true",
+			Spec:  sandbox.Spec{Image: gitImage, Network: network, Env: map[string]string{"HOME": "/home/agent"}},
+			Guard: sandbox.Guard{WorkspaceRoot: t.TempDir(), AllowedEnv: []string{"HOME", "PREVIEW_URL"}, NoSecrets: true}}
+		_, err := a.Draft(context.Background(), sampleTask())
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", network)) {
+			t.Errorf("network %q: err = %v, want one naming the network", network, err)
+		}
+		if len(rec.calls) != 0 {
+			t.Errorf("network %q: the sandbox was called: %v", network, rec.calls)
 		}
 	}
 }

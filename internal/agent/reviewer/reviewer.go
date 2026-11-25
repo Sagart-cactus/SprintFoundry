@@ -47,8 +47,8 @@ type Agent struct {
 	Label   string
 	Sandbox sandbox.Sandbox
 	// Spec describes the sandbox. Workdir is ignored; the agent works in
-	// /workspace. The network should be proxy-only, on a network the
-	// preview has joined (see containerbox.Network.Attach).
+	// /workspace. The network must be proxy-only, on a network the preview
+	// has joined (see containerbox.Network.Attach); Draft refuses any other.
 	Spec sandbox.Spec
 	// Guard must allow PREVIEW_URL, which Draft adds to the environment.
 	Guard sandbox.Guard
@@ -69,6 +69,10 @@ var previewURL = regexp.MustCompile(`^http://[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}:[0
 // Draft asks the agent for one draft. The sandbox gets the task and the
 // skills, and nothing of the repository.
 func (a *Agent) Draft(ctx context.Context, t Task) (Draft, error) {
+	// The reviewer reaches the proxy and the preview, and nothing else.
+	if a.Spec.Network != sandbox.NetworkProxyOnly {
+		return Draft{}, fmt.Errorf("reviewer: the sandbox network must be %q, not %q", sandbox.NetworkProxyOnly, a.Spec.Network)
+	}
 	if !previewURL.MatchString(t.PreviewURL) {
 		return Draft{}, fmt.Errorf("reviewer: preview URL %q is not of the form http://name:port", t.PreviewURL)
 	}
