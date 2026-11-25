@@ -141,11 +141,12 @@ func Check(content []byte, allowedBases []string) error {
 			}
 		}
 		// A here-document's lines are not instructions, and this check
-		// cannot tell where one ends.
-		for _, a := range rest {
-			if strings.HasPrefix(a, "<<") {
-				return refuse(start, "%s with a here-document is not allowed", keyword)
-			}
+		// cannot tell where one ends. The builder opens one on any word like
+		// <<NAME or 3<<NAME, so any "<<" in an instruction is refused. That
+		// also refuses a here-string (<<<) and a left shift, which a build
+		// can write another way.
+		if strings.Contains(line, "<<") {
+			return refuse(start, "%s holds \"<<\", which the builder may read as the start of a here-document; here-documents are not allowed. Write a here-string (<<<) or a left shift (<<) another way, for example with echo and a pipe", keyword)
 		}
 
 		switch keyword {
