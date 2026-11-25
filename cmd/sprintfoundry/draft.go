@@ -210,16 +210,27 @@ type jobInputs struct {
 	builderSkills, reviewerSkills string
 }
 
-// createJob freezes the inputs and creates the job. A job is named by the
-// issue text, not by the criteria with notes: the allowance, the cap and
-// the job's uniqueness follow the issue text.
-func (a *approval) createJob(ctx context.Context, in jobInputs) (int, error) {
-	// Every new text of an issue would start with a fresh allowance and a
-	// fresh request cap. Say so, and ask for it explicitly.
+// jobID is the ID of the job this approval creates. It follows the issue
+// text, not the criteria with notes, so every draft of one text names the
+// same job.
+func (a *approval) jobID() string {
+	if a.issue.source == postgres.SourceLinear {
+		return linearJobID(a.repository, a.issue.key, a.issueDigest)
+	}
+	return jobID(a.repository, a.issue.number, a.issueDigest)
+}
+
+// refuseEarlierJobs runs before anything is drafted, reserved, built or
+// approved. A job for this text of the issue already exists: no draft of it
+// could ever be approved, --again or not. Jobs for other texts of the issue
+// would leave this one with a fresh allowance and request cap: that needs
+// --again.
+func (a *approval) refuseEarlierJobs(ctx context.Context) error {
 	jobs, err := a.env.store.Jobs(ctx)
 	if err != nil {
-		return 0, err
+		return err
 	}
+	id := a.jobID()
 	var earlier []string
 	for _, j := range jobs {
 		// A GitHub issue belongs to its repository. A Linear issue does not,
@@ -229,15 +240,32 @@ func (a *approval) createJob(ctx context.Context, in jobInputs) (int, error) {
 		if a.issue.source == postgres.SourceLinear {
 			same = j.Source == a.issue.source && j.IssueUID == a.issue.uid
 		}
+		// The same text in the same repository is this job, also for a
+		// Linear issue whose identifier, and so its job ID, changed since.
+		if j.ID == id || (same && j.Repository == a.repository && j.IssueDigest == a.issueDigest) {
+			return fmt.Errorf("issue %s is already approved as job %s (%s) with this text; the same text cannot be approved again, so nothing was drafted or approved",
+				a.issue.ref(), j.ID, j.State)
+		}
 		if same {
 			earlier = append(earlier, fmt.Sprintf("%s in %s (%s)", j.ID, strings.TrimPrefix(j.Repository, "github.com/"), j.State))
 		}
 	}
 	if len(earlier) > 0 && !a.again {
-		return 0, fmt.Errorf("issue %s already has jobs: %s. A new job starts with a new evaluation allowance and request cap; pass --again if that is what you want", a.issue.ref(), strings.Join(earlier, ", "))
+		return fmt.Errorf("issue %s already has jobs: %s. A new job starts with a new evaluation allowance and request cap; pass --again if that is what you want", a.issue.ref(), strings.Join(earlier, ", "))
+	}
+	return nil
+}
+
+// createJob freezes the inputs and creates the job. A job is named by the
+// issue text, not by the criteria with notes: the allowance, the cap and
+// the job's uniqueness follow the issue text.
+func (a *approval) createJob(ctx context.Context, in jobInputs) (int, error) {
+	if err := a.refuseEarlierJobs(ctx); err != nil {
+		return 0, err
 	}
 	spec := in.spec
 	if spec == nil {
+		var err error
 		if spec, _, err = a.runSpec(ctx); err != nil {
 			return 0, err
 		}
@@ -250,12 +278,9 @@ func (a *approval) createJob(ctx context.Context, in jobInputs) (int, error) {
 		return 0, fmt.Errorf("the stored suite parses to %s, not %s", parsed.SuiteDigest(), in.suiteDigest)
 	}
 
-	job := postgres.Job{ID: jobID(a.repository, a.issue.number, a.issueDigest), Repository: a.repository, Source: a.issue.source,
+	job := postgres.Job{ID: a.jobID(), Repository: a.repository, Source: a.issue.source,
 		Issue: a.issue.number, IssueKey: a.issue.key, IssueUID: a.issue.uid, IssueTitle: strings.TrimSpace(a.issue.title),
 		Base: in.base, BaseBranch: in.branch, IssueDigest: a.issueDigest, BuilderSkills: in.builderSkills, ReviewerSkills: in.reviewerSkills}
-	if a.issue.source == postgres.SourceLinear {
-		job.ID = linearJobID(a.repository, a.issue.key, a.issueDigest)
-	}
 	if job.Inputs.CriteriaDigest, err = a.env.store.PutInput(ctx, "criteria", in.criteria); err != nil {
 		return 0, err
 	}
@@ -565,6 +590,9 @@ func (a *approval) buildBase(ctx context.Context, b draftBase) (string, error) {
 // draftByReviewer asks the reviewer for a draft, a new one of previous when
 // it is set, and shows it.
 func (a *approval) draftByReviewer(ctx context.Context, rs reviewerSettings, previous *postgres.Draft, note string) (int, error) {
+	if err := a.refuseEarlierJobs(ctx); err != nil {
+		return 0, err
+	}
 	var earlier *reviewer.Draft
 	if previous != nil {
 		d, err := a.previousDraft(ctx, *previous)
@@ -628,6 +656,9 @@ func (a *approval) draftByReviewer(ctx context.Context, rs reviewerSettings, pre
 // the reviewer's would be shown: run against the unchanged application and
 // stored by its digest.
 func (a *approval) draftEdited(ctx context.Context, suite checks.Suite, baselines map[string]checks.Baseline, rawNotes string) (int, error) {
+	if err := a.refuseEarlierJobs(ctx); err != nil {
+		return 0, err
+	}
 	b, err := a.prepareDraft(ctx)
 	if err != nil {
 		return 0, err

@@ -811,3 +811,90 @@ func TestALinearDraftSurvivesANewIdentifier(t *testing.T) {
 		t.Errorf("jobs %+v", jobs)
 	}
 }
+
+// Once an issue's text is approved as a job, no draft of that text can ever
+// be approved. Drafting it again is refused, with or without --again,
+// before any request is reserved or anything is built. A new text of the
+// issue needs --again, as before.
+func TestNoDraftForAnIssueTextThatIsAlreadyAJob(t *testing.T) {
+	w := useApproveWorld(t)
+	ctx := context.Background()
+	base := []string{"--repo", "o/r", "--issue", "12", "--runspec", demoRunSpec(), "--max-requests", "40", "--request-cap", "100"}
+	code, out, errs := runApprove(base...)
+	if code != 3 {
+		t.Fatalf("draft: exit %d\n%s\n%s", code, out, errs)
+	}
+	digest := shownDigest(t, out)
+	if code, out, errs := runApprove(append(base, "--digest", digest)...); code != 0 {
+		t.Fatalf("approve: exit %d\n%s\n%s", code, out, errs)
+	}
+	job := w.jobs(t)[0].ID
+	drafts, built := len(w.drafts), len(w.built)
+
+	dir := t.TempDir()
+	edited := filepath.Join(dir, "checks.yaml")
+	if err := os.WriteFile(edited, []byte(draftedSuite), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handWritten := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(handWritten, []byte(strings.NewReplacer("    baseline: fails\n", "", "    baseline: passes\n", "").Replace(draftedSuite)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = runApprove(append(slices.Clone(base), "--checks", handWritten)...)
+	if code != 3 {
+		t.Fatalf("hand-written first call: exit %d\n%s\n%s", code, out, errs)
+	}
+	handDigest := shownDigest(t, out)
+	for name, args := range map[string][]string{
+		"a new draft":                   base,
+		"a new draft with --again":      append(slices.Clone(base), "--again"),
+		"a redraft":                     append(slices.Clone(base), "--digest", digest, "--redraft", "Once more.", "--again"),
+		"an edited draft":               append(slices.Clone(base), "--checks", edited, "--again"),
+		"a hand-written suite approved": append(slices.Clone(base), "--checks", handWritten, "--again", "--digest", handDigest),
+	} {
+		code, out, errs := runApprove(args...)
+		if code != 1 || !strings.Contains(errs, "already approved as job "+job) {
+			t.Errorf("%s: exit %d\n%s\n%s", name, code, out, errs)
+		}
+	}
+	if len(w.drafts) != drafts || len(w.built) != built {
+		t.Errorf("after the refusals: reviewer called %d times (was %d), builds %v", len(w.drafts), drafts, w.built)
+	}
+	// Only the first draft's 40 requests are reserved.
+	text := postgres.Digest([]byte("# Export invoices\n\nAs an owner I can export my invoices as CSV.\n"))
+	if err := w.store.ReserveRequests(ctx, "github.com/o/r", text, 60, 100); err != nil {
+		t.Errorf("the refusals reserved requests: %v", err)
+	}
+
+	// A new text of the issue is another job, and needs --again.
+	w.remote.issueBody = "As an owner I can export my invoices as CSV, archived ones included."
+	if code, out, errs := runApprove(base...); code != 1 || !strings.Contains(errs, "pass --again") {
+		t.Errorf("new text without --again: exit %d\n%s\n%s", code, out, errs)
+	}
+	if len(w.drafts) != drafts {
+		t.Errorf("drafted a new text without --again")
+	}
+	if code, out, errs := runApprove(append(base, "--again")...); code != 3 {
+		t.Errorf("new text with --again: exit %d\n%s\n%s", code, out, errs)
+	}
+}
+
+// A Linear issue whose identifier changed is still the same issue: its
+// approved text is refused under the new identifier too.
+func TestNoDraftForARenamedLinearIssueText(t *testing.T) {
+	w := useApproveWorld(t)
+	w.remote.linear = approvedIssue{source: postgres.SourceLinear, key: "ENG-7", uid: "lin-uid-7", title: "Export invoices",
+		body: "As an owner I can export my invoices as CSV.", open: true}
+	code, out, errs := runApprove("--repo", "o/r", "--linear", "ENG-7", "--runspec", demoRunSpec())
+	if code != 3 {
+		t.Fatalf("draft: exit %d\n%s\n%s", code, out, errs)
+	}
+	if code, out, errs := runApprove("--repo", "o/r", "--linear", "ENG-7", "--runspec", demoRunSpec(), "--digest", shownDigest(t, out)); code != 0 {
+		t.Fatalf("approve: exit %d\n%s\n%s", code, out, errs)
+	}
+	w.remote.linear.key = "OPS-7"
+	code, out, errs = runApprove("--repo", "o/r", "--linear", "OPS-7", "--runspec", demoRunSpec(), "--again")
+	if code != 1 || !strings.Contains(errs, "already approved as job job-eng-7-") || len(w.drafts) != 1 {
+		t.Errorf("renamed issue: exit %d, %d drafts\n%s\n%s", code, len(w.drafts), out, errs)
+	}
+}
