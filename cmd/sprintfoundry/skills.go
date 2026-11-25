@@ -275,14 +275,10 @@ func skillHoldingSecret(list []skills.Skill, secrets ...skillSecret) (name, kind
 // use before it reaches a sandbox. The error names the kind of secret,
 // never its value.
 func refuseSecrets(ctx context.Context, sk skills.Skill, warn io.Writer) error {
-	secrets := []skillSecret{modelKeySecret(os.Getenv("OPENAI_API_KEY")), linearKeySecret()}
 	ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if token, err := github.TokenFromGH(ghCtx); err == nil {
-		secrets = append(secrets, ghTokenSecret(token))
-	} else {
-		secrets = append(secrets, ghTokenSecret(""))
-	}
+	token, _ := github.TokenFromGH(ghCtx) // no gh login: empty, and named below
+	secrets := []skillSecret{modelKeySecret(os.Getenv("OPENAI_API_KEY")), ghTokenSecret(token), linearKeySecret()}
 	var unchecked []string
 	for _, s := range secrets {
 		if strings.TrimSpace(s.value) == "" {
