@@ -24,10 +24,14 @@ func TestDraftRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	spec, err := s.PutInput(ctx, "run-spec", []byte("version: 1\n# spec\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := postgres.Draft{
 		Digest: "sha256:d1", Repository: "github.com/o/r", Source: postgres.SourceLinear, IssueRef: "ENG-7",
 		IssueDigest: "sha256:i1", Base: "0123456789abcdef0123456789abcdef01234567", BaseBranch: "main",
-		CriteriaDigest: criteria, SuiteDigest: suite,
+		CriteriaDigest: criteria, SuiteDigest: suite, RunSpecDigest: spec,
 		Interface: "The export is served at `GET /invoices/export.csv`.", Rationale: "I looked at /invoices.",
 		BuilderSkills: "sha256:b1", ReviewerSkills: "",
 		Baseline: json.RawMessage(`[{"ID":"export-owner","Want":"fails","Got":"failed"}]`),

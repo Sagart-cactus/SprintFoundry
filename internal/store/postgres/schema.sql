@@ -214,3 +214,6 @@ CREATE TABLE IF NOT EXISTS sf_drafts (
     baseline        jsonb       NOT NULL DEFAULT '[]',
     created_at      timestamptz NOT NULL DEFAULT now()
 );
+-- The run spec a draft was made and run against. A job approved from the
+-- draft uses it, so its checks were baselined under the spec they run under.
+ALTER TABLE sf_drafts ADD COLUMN IF NOT EXISTS runspec_digest text NOT NULL DEFAULT '';

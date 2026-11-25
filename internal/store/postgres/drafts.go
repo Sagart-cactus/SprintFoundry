@@ -27,6 +27,9 @@ type Draft struct {
 	// CriteriaDigest and SuiteDigest name stored inputs: the issue text with
 	// the notes, and the suite without baseline fields.
 	CriteriaDigest, SuiteDigest string
+	// RunSpecDigest names the stored run spec the draft was made and run
+	// against.
+	RunSpecDigest string
 	// Interface and Rationale are the cleaned notes and rationale.
 	Interface, Rationale string
 	// BuilderSkills and ReviewerSkills are frozen skill list digests; empty
@@ -50,11 +53,11 @@ func (s *Store) PutDraft(ctx context.Context, d Draft) error {
 	}
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO sf_drafts (digest, repository, source, issue_ref, issue_digest, base, base_branch, criteria_digest,
-		                        suite_digest, interface, rationale, builder_skills, reviewer_skills, baseline)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		                        suite_digest, interface, rationale, builder_skills, reviewer_skills, baseline, runspec_digest)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		 ON CONFLICT (digest) DO UPDATE SET rationale = EXCLUDED.rationale, baseline = EXCLUDED.baseline, created_at = now()`,
 		d.Digest, d.Repository, d.Source, d.IssueRef, d.IssueDigest, d.Base, d.BaseBranch, d.CriteriaDigest,
-		d.SuiteDigest, d.Interface, d.Rationale, d.BuilderSkills, d.ReviewerSkills, []byte(baseline))
+		d.SuiteDigest, d.Interface, d.Rationale, d.BuilderSkills, d.ReviewerSkills, []byte(baseline), d.RunSpecDigest)
 	if err != nil {
 		return fmt.Errorf("postgres: store draft: %w", err)
 	}
@@ -67,10 +70,10 @@ func (s *Store) GetDraft(ctx context.Context, digest string) (Draft, error) {
 	var baseline []byte
 	err := s.pool.QueryRow(ctx,
 		`SELECT repository, source, issue_ref, issue_digest, base, base_branch, criteria_digest, suite_digest,
-		        interface, rationale, builder_skills, reviewer_skills, baseline, created_at
+		        interface, rationale, builder_skills, reviewer_skills, baseline, created_at, runspec_digest
 		 FROM sf_drafts WHERE digest = $1`, digest).
 		Scan(&d.Repository, &d.Source, &d.IssueRef, &d.IssueDigest, &d.Base, &d.BaseBranch, &d.CriteriaDigest, &d.SuiteDigest,
-			&d.Interface, &d.Rationale, &d.BuilderSkills, &d.ReviewerSkills, &baseline, &d.CreatedAt)
+			&d.Interface, &d.Rationale, &d.BuilderSkills, &d.ReviewerSkills, &baseline, &d.CreatedAt, &d.RunSpecDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Draft{}, ErrNotFound
 	}

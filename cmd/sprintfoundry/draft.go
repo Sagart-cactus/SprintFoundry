@@ -198,7 +198,10 @@ func (a *approval) fetch(ctx context.Context, commit string) (string, error) {
 type jobInputs struct {
 	criteria, suite []byte
 	// suiteDigest, when set, is the digest the suite must parse to.
-	suiteDigest                   string
+	suiteDigest string
+	// spec, when set, is the run spec; otherwise --runspec or the
+	// registered one.
+	spec                          []byte
 	base, branch                  string
 	builderSkills, reviewerSkills string
 }
@@ -229,9 +232,11 @@ func (a *approval) createJob(ctx context.Context, in jobInputs) (int, error) {
 	if len(earlier) > 0 && !a.again {
 		return 0, fmt.Errorf("issue %s already has jobs: %s. A new job starts with a new evaluation allowance and request cap; pass --again if that is what you want", a.issue.ref(), strings.Join(earlier, ", "))
 	}
-	spec, _, err := a.runSpec(ctx)
-	if err != nil {
-		return 0, err
+	spec := in.spec
+	if spec == nil {
+		if spec, _, err = a.runSpec(ctx); err != nil {
+			return 0, err
+		}
 	}
 	parsed, err := controller.ParseInputs(in.criteria, in.suite, spec)
 	if err != nil {
@@ -436,8 +441,8 @@ func digestOf(v any) string {
 }
 
 // draftDigest is the approval digest of a draft. It covers the issue text,
-// the notes, the suite, both skill lists and the base commit; the notes and
-// the issue text together also fix the criteria.
+// the notes, the suite, the run spec, both skill lists and the base commit;
+// the notes and the issue text together also fix the criteria.
 func draftDigest(d postgres.Draft) string {
 	notes := ""
 	if d.Interface != "" {
@@ -447,10 +452,11 @@ func draftDigest(d postgres.Draft) string {
 		IssueDigest    string `json:"issue_digest"`
 		Interface      string `json:"interface"`
 		Suite          string `json:"suite"`
+		RunSpec        string `json:"runspec"`
 		BuilderSkills  string `json:"builder_skills"`
 		ReviewerSkills string `json:"reviewer_skills"`
 		Base           string `json:"base"`
-	}{d.IssueDigest, notes, d.SuiteDigest, d.BuilderSkills, d.ReviewerSkills, d.Base})
+	}{d.IssueDigest, notes, d.SuiteDigest, d.RunSpecDigest, d.BuilderSkills, d.ReviewerSkills, d.Base})
 }
 
 // handWrittenDigest is the approval digest of a suite written by hand. It
@@ -647,12 +653,15 @@ func (a *approval) showDraft(ctx context.Context, b draftBase, image string, sui
 	}
 
 	d := postgres.Draft{Repository: a.repository, Source: a.issue.source, IssueRef: a.issue.ref(), IssueDigest: a.issueDigest,
-		Base: b.commit, BaseBranch: b.branch, SuiteDigest: suite.Digest(), Interface: notes, Rationale: rationale,
+		Base: b.commit, BaseBranch: b.branch, SuiteDigest: suite.Digest(), RunSpecDigest: parsed.Spec().Digest(), Interface: notes, Rationale: rationale,
 		BuilderSkills: b.builderSkills, ReviewerSkills: b.reviewerSkills, Baseline: shown}
 	if d.CriteriaDigest, err = a.env.store.PutInput(ctx, "criteria", criteria); err != nil {
 		return 0, err
 	}
 	if err := a.env.store.PutInputAs(ctx, "check-suite", d.SuiteDigest, frozenSuite); err != nil {
+		return 0, err
+	}
+	if err := a.env.store.PutInputAs(ctx, "run-spec", d.RunSpecDigest, b.specText); err != nil {
 		return 0, err
 	}
 	d.Digest = draftDigest(d)
@@ -791,8 +800,8 @@ func (a *approval) previousDraft(ctx context.Context, d postgres.Draft) (reviewe
 	return reviewer.Draft{Suite: editable, Interface: d.Interface, Rationale: d.Rationale}, nil
 }
 
-// approveDraft creates the job of a stored draft: its criteria, suite and
-// skill lists, built on the commit it was checked against.
+// approveDraft creates the job of a stored draft: its criteria, suite, run
+// spec and skill lists, built on the commit it was checked against.
 func (a *approval) approveDraft(ctx context.Context, digest string) (int, error) {
 	d, err := a.storedDraft(ctx, digest)
 	if err != nil {
@@ -806,9 +815,24 @@ func (a *approval) approveDraft(ctx context.Context, digest string) (int, error)
 	if err != nil {
 		return 0, err
 	}
+	// The checks were drafted and run against the base under this run spec;
+	// the job runs under it too, whatever is registered now.
+	spec, err := a.env.store.GetInput(ctx, d.RunSpecDigest)
+	if err != nil {
+		return 0, fmt.Errorf("the run spec of draft %s: %w", digest, err)
+	}
+	if a.specPath != "" {
+		_, given, err := a.runSpec(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if given.Digest() != d.RunSpecDigest {
+			return 0, fmt.Errorf("draft %s was made under another run spec than %s; approve it without --runspec, or run approve without --digest for a new draft under this one", digest, a.specPath)
+		}
+	}
 	if _, err := a.fetch(ctx, d.Base); err != nil {
 		return 0, err
 	}
-	return a.createJob(ctx, jobInputs{criteria: criteria, suite: suite, suiteDigest: d.SuiteDigest, base: d.Base, branch: d.BaseBranch,
+	return a.createJob(ctx, jobInputs{criteria: criteria, suite: suite, suiteDigest: d.SuiteDigest, spec: spec, base: d.Base, branch: d.BaseBranch,
 		builderSkills: d.BuilderSkills, reviewerSkills: d.ReviewerSkills})
 }

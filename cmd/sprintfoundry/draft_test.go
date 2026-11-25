@@ -572,6 +572,91 @@ func TestTheWrittenDraftFilesAreTheSameDraft(t *testing.T) {
 	}
 }
 
+// otherRunSpec is the demo run spec with one more actor: a different spec
+// the draft was never run under.
+func otherRunSpec(t *testing.T) []byte {
+	t.Helper()
+	text := strings.Replace(string(mustRead(t, demoRunSpec())), "  visitor: { headers: {} }\n",
+		"  visitor: { headers: {} }\n  admin:   { headers: { Cookie: session=admin-session } }\n", 1)
+	if _, err := runspec.Parse([]byte(text)); err != nil || !strings.Contains(text, "admin") {
+		t.Fatalf("other run spec: %v\n%s", err, text)
+	}
+	return []byte(text)
+}
+
+// register stores a registration of o/r with the given run spec and returns
+// the spec's digest.
+func (w *approveWorld) register(t *testing.T, specText []byte) string {
+	t.Helper()
+	ctx := context.Background()
+	spec, err := runspec.Parse(specText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.store.PutInputAs(ctx, "run-spec", spec.Digest(), specText); err != nil {
+		t.Fatal(err)
+	}
+	other, err := w.store.PutInput(ctx, "criteria", []byte("registered criteria"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.store.Register(ctx, postgres.Registration{Repository: "github.com/o/r", CriteriaDigest: other,
+		SuiteDigest: other, RunSpecDigest: spec.Digest()}); err != nil {
+		t.Fatal(err)
+	}
+	return spec.Digest()
+}
+
+// The run spec is part of the draft: a job approved from it runs under the
+// spec its checks were drafted and baselined under, even after the
+// registration changed.
+func TestApprovingADraftUsesItsRunSpec(t *testing.T) {
+	w := useApproveWorld(t)
+	drafted := w.register(t, mustRead(t, demoRunSpec()))
+	code, out, errs := runApprove("--repo", "o/r", "--issue", "12")
+	if code != 3 {
+		t.Fatalf("first call: exit %d\n%s\n%s", code, out, errs)
+	}
+	digest := shownDigest(t, out)
+	if d, err := w.store.GetDraft(context.Background(), digest); err != nil || d.RunSpecDigest != drafted {
+		t.Fatalf("draft run spec %q, %v; want %s", d.RunSpecDigest, err, drafted)
+	}
+	if later := w.register(t, otherRunSpec(t)); later == drafted {
+		t.Fatal("the registration did not change")
+	}
+	if code, out, errs := runApprove("--repo", "o/r", "--issue", "12", "--digest", digest); code != 0 {
+		t.Fatalf("second call: exit %d\n%s\n%s", code, out, errs)
+	}
+	jobs := w.jobs(t)
+	if len(jobs) != 1 || jobs[0].Inputs.RunSpecDigest != drafted {
+		t.Fatalf("jobs %+v, want run spec %s", jobs, drafted)
+	}
+	if got := w.input(t, drafted); got != string(mustRead(t, demoRunSpec())) {
+		t.Errorf("stored run spec %q", got)
+	}
+}
+
+// A second call that names another run spec than the draft was made under
+// is refused, and no job is created.
+func TestADraftIsNotApprovedUnderAnotherRunSpec(t *testing.T) {
+	w := useApproveWorld(t)
+	code, out, errs := runApprove("--repo", "o/r", "--issue", "12", "--runspec", demoRunSpec())
+	if code != 3 {
+		t.Fatalf("first call: exit %d\n%s\n%s", code, out, errs)
+	}
+	other := filepath.Join(t.TempDir(), "runspec.yaml")
+	if err := os.WriteFile(other, otherRunSpec(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = runApprove("--repo", "o/r", "--issue", "12", "--runspec", other, "--digest", shownDigest(t, out))
+	if code != 1 || !strings.Contains(errs, "another run spec") {
+		t.Errorf("exit %d\n%s\n%s", code, out, errs)
+	}
+	if len(w.jobs(t)) != 0 || len(w.remote.fetched) != 1 {
+		t.Errorf("jobs %v, fetched %v", w.jobs(t), w.remote.fetched)
+	}
+}
+
 func TestDraftYAMLRoundTrips(t *testing.T) {
 	suite, wants, err := checks.ParseDraft([]byte(draftedSuite))
 	if err != nil {
