@@ -170,7 +170,14 @@ func checkMount(spec string, stages map[string]bool, stageCount int) error {
 			from = value
 		}
 	}
-	if kind != "bind" && kind != "cache" && kind != "tmpfs" {
+	// A cache mount keeps its files between builds, so one build's files
+	// would reach another: a candidate's into the unchanged application the
+	// reviewer explores and baselines run against, or into another
+	// candidate. Builds have no network, so a cache only saves time.
+	if kind == "cache" {
+		return fmt.Errorf("mount type %q keeps files from one build for the next, so a candidate could change another build; it is not allowed", kind)
+	}
+	if kind != "bind" && kind != "tmpfs" {
 		return fmt.Errorf("mount type %q is not allowed", kind)
 	}
 	if from != "" && !isEarlierStage(from, stages, stageCount+1) {
