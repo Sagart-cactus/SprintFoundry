@@ -186,13 +186,15 @@ func Check(content []byte, allowedBases []string) error {
 			if strings.Contains(image, "$") {
 				return refuse(start, "FROM %q uses a variable, so the base image cannot be checked", image)
 			}
-			if _, earlier := stages[strings.ToLower(image)]; !allowed[image] && !earlier {
+			// The builder looks a stage up by its exact name and takes any
+			// other name for an image, so the check does the same.
+			if _, earlier := stages[image]; !allowed[image] && !earlier {
 				return refuse(start, "base image %q is not in the run spec's list", image)
 			}
 			if len(rest) >= 3 && strings.EqualFold(rest[1], "AS") {
-				name := strings.ToLower(rest[2])
+				name := rest[2]
 				if !stageName.MatchString(name) {
-					return refuse(start, "stage name %q is not valid", rest[2])
+					return refuse(start, "stage name %q is not valid: it must be lower case letters, digits, '_', '.' and '-', as written in every reference to it", name)
 				}
 				stages[name] = stageCount
 			}
@@ -271,11 +273,11 @@ func splitFlags(args []string) (flags, rest []string) {
 }
 
 // isEarlierStage reports whether ref names a stage before the current one,
-// whose index is stageCount-1: by its name, or by its index written as a
-// plain decimal number. Anything else, the current stage included, the
+// whose index is stageCount-1: by its exact name, or by its index written
+// as a plain decimal number. Anything else, the current stage included, the
 // builder may take for an image to pull.
 func isEarlierStage(ref string, stages map[string]int, stageCount int) bool {
-	if i, ok := stages[strings.ToLower(ref)]; ok {
+	if i, ok := stages[ref]; ok {
 		return i < stageCount-1
 	}
 	n, err := strconv.Atoi(ref)
