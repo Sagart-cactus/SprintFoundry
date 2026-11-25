@@ -10,6 +10,7 @@
 package dockerfile
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -70,7 +71,8 @@ func Check(content []byte, allowedBases []string) error {
 			}
 		}
 	}
-	stages := map[string]bool{}
+	// stages maps each stage name to its index.
+	stages := map[string]int{}
 	stageCount := 0
 	sawInstruction := false
 
@@ -140,6 +142,32 @@ func Check(content []byte, allowedBases []string) error {
 				return refuse(start, "%s flag %s holds a quote, a backslash or a variable, which this check does not read the way the builder does", keyword, printable(f))
 			}
 		}
+		// The builder splits flag words byte by byte, so a byte of a UTF-8
+		// letter such as 0xA0 in "à" or 0x85 in "ą" separates two flags
+		// for it and none for this check. Only plain ASCII is allowed in an
+		// instruction, except in a LABEL, which may hold any text but no
+		// flag.
+		if keyword == "LABEL" {
+			if strings.Contains(line, "--") {
+				return refuse(start, "LABEL holds \"--\", which the builder may read as a flag")
+			}
+		} else if b := firstNonASCII(line); b >= 0 {
+			return refuse(start, "%s holds byte 0x%02X; only ASCII is allowed outside a LABEL, because the builder splits flags byte by byte", keyword, b)
+		}
+		// The JSON form of ADD, COPY and VOLUME is decoded by the builder,
+		// escapes included. It is decoded here too, and the checks below
+		// run on what it decodes to; an escape is refused outright.
+		if (keyword == "ADD" || keyword == "COPY" || keyword == "VOLUME") && len(rest) > 0 && strings.HasPrefix(rest[0], "[") {
+			text := strings.Join(rest, " ")
+			if strings.Contains(text, "\\") {
+				return refuse(start, "%s in JSON form holds a backslash, which the builder decodes as an escape", keyword)
+			}
+			var list []string
+			if err := json.Unmarshal([]byte(text), &list); err != nil {
+				return refuse(start, "%s in JSON form is not a list of strings: %v", keyword, err)
+			}
+			rest = list
+		}
 		// A here-document's lines are not instructions, and this check
 		// cannot tell where one ends. The builder opens one on any word like
 		// <<NAME or 3<<NAME, so any "<<" in an instruction is refused. That
@@ -158,7 +186,7 @@ func Check(content []byte, allowedBases []string) error {
 			if strings.Contains(image, "$") {
 				return refuse(start, "FROM %q uses a variable, so the base image cannot be checked", image)
 			}
-			if !allowed[image] && !stages[strings.ToLower(image)] {
+			if _, earlier := stages[strings.ToLower(image)]; !allowed[image] && !earlier {
 				return refuse(start, "base image %q is not in the run spec's list", image)
 			}
 			if len(rest) >= 3 && strings.EqualFold(rest[1], "AS") {
@@ -166,7 +194,7 @@ func Check(content []byte, allowedBases []string) error {
 				if !stageName.MatchString(name) {
 					return refuse(start, "stage name %q is not valid", rest[2])
 				}
-				stages[name] = true
+				stages[name] = stageCount
 			}
 			stageCount++
 		case "COPY", "ADD":
@@ -242,37 +270,54 @@ func splitFlags(args []string) (flags, rest []string) {
 	return args, nil
 }
 
-func isEarlierStage(ref string, stages map[string]bool, stageCount int) bool {
-	if stages[strings.ToLower(ref)] {
-		return true
+// isEarlierStage reports whether ref names a stage before the current one,
+// whose index is stageCount-1: by its name, or by its index written as a
+// plain decimal number. Anything else, the current stage included, the
+// builder may take for an image to pull.
+func isEarlierStage(ref string, stages map[string]int, stageCount int) bool {
+	if i, ok := stages[strings.ToLower(ref)]; ok {
+		return i < stageCount-1
 	}
-	if n, err := strconv.Atoi(ref); err == nil {
-		return n >= 0 && n < stageCount-1
-	}
-	return false
+	n, err := strconv.Atoi(ref)
+	return err == nil && strconv.Itoa(n) == ref && n >= 0 && n < stageCount-1
 }
 
-func checkMount(spec string, stages map[string]bool, stageCount int) error {
+// firstNonASCII returns the first byte of s that is not ASCII, or -1.
+func firstNonASCII(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return int(s[i])
+		}
+	}
+	return -1
+}
+
+func checkMount(spec string, stages map[string]int, stageCount int) error {
 	// A mount this check cannot read is refused, never taken for a bind
 	// mount: no quotes or backslashes, and exactly one type key.
 	if strings.ContainsAny(spec, "\"'\\") {
 		return fmt.Errorf("mount %q holds a quote or a backslash, which this check does not read the way the builder does", spec)
 	}
-	kind, types := "", 0
-	from := ""
+	// The builder resolves every from= of a mount, pulling an image for
+	// each one it cannot place, and keeps the last: no key may repeat.
+	values := map[string]string{}
+	count := map[string]int{}
 	for _, part := range strings.Split(spec, ",") {
 		key, value, _ := strings.Cut(part, "=")
-		switch strings.ToLower(key) {
-		case "type":
-			kind = strings.ToLower(value)
-			types++
-		case "from":
-			from = value
-		}
+		key = strings.ToLower(key)
+		values[key] = value
+		count[key]++
 	}
-	if types != 1 {
+	if count["type"] != 1 {
 		return fmt.Errorf("mount %q must name its type once, as type=bind or type=tmpfs", spec)
 	}
+	for key, n := range count {
+		if n > 1 {
+			return fmt.Errorf("mount %q names %q more than once", spec, key)
+		}
+	}
+	kind := strings.ToLower(values["type"])
+	from, hasFrom := values["from"]
 	// A cache mount keeps its files between builds, so one build's files
 	// would reach another: a candidate's into the unchanged application the
 	// reviewer explores and baselines run against, or into another
@@ -283,7 +328,7 @@ func checkMount(spec string, stages map[string]bool, stageCount int) error {
 	if kind != "bind" && kind != "tmpfs" {
 		return fmt.Errorf("mount type %q is not allowed", kind)
 	}
-	if from != "" && !isEarlierStage(from, stages, stageCount+1) {
+	if hasFrom && !isEarlierStage(from, stages, stageCount) {
 		return fmt.Errorf("mount from %q takes files from outside this build", from)
 	}
 	return nil
