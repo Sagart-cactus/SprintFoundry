@@ -198,6 +198,34 @@ One window stays open by design: if a hold is lost while the effect is being per
 | The footer names the job's own issue and the builder; a round stored before descriptions keeps its title | `TestThePullRequestNamesItsOwnIssueInTheFooter` |
 | After a kill at any step, each pull request has the cleaned builder title and body and the footer for its own issue, GitHub or Linear, and the commit subject is the title | `TestRecoveryAfterAKillAtEveryStep` |
 
+## Roles, skills and drafted checks
+
+| Rule | Test |
+|---|---|
+| A skill is a folder with a `SKILL.md` that names it; a missing name, a bad name, a symlink, a `.git` entry, an oversized or too numerous set of files, invalid text or hidden characters are refused; binary files are allowed | `TestLoadAcceptsAWellFormedSkill`, `TestLoadRefuses`, `TestLoadFileCountLimit`, `TestLoadSizeLimit`, `TestLoadAcceptsBinaryFiles` |
+| A skill's digest does not depend on file times or order, and its archive loads back as the same skill; a bad archive is refused | `TestArchiveIsCanonical`, `TestArchiveRoundTrip`, `TestFromArchiveRefuses` |
+| A skill that holds a key or token is found | `TestContainsFindsASecret` |
+| Skill files are known by their Git blob, so a copy in a patch can be recognised | `TestFileBlobsMatchGit` |
+| `skills add`, `list` and `remove` work for every repository and for one; a skill that holds a key is refused and nothing is stored; adding a builder skill says the builder reads it; a Git source is pinned to the commit named | `TestSkillsAddListRemove`, `TestSkillsAddRefusesASkillHoldingAKey`, `TestSkillsAddWarnsForBuilderSkills`, `TestSkillsAddFromGitPinsTheCommit`, `TestGitHubRepoFromURL` |
+| A repository's skill replaces an organisation skill of the same name; a removed skill is gone | `TestSkillsResolveRepositoryOverOrganisation`, `TestRemoveSkill` |
+| A job's skill lists are frozen at approval and read back unchanged; approval freezes each role's skills | `TestFrozenSkillListIsStableAndReadBack`, `TestApprovalFreezesEachRolesSkills`, `TestAHandWrittenApprovalBindsTheSkillLists` |
+| The role's skills are copied into the sandbox home, to both skill paths, and never into the patch | `TestSkillsAreInTheHomeAndNeverInThePatch`, `TestSkillsTarShapeAndRefusals` |
+| A passing change that copies a skill file goes to a person and is not pushed; an empty file is not a copy | `TestAChangeThatCopiesASkillFileGoesToAPerson`, `TestAChangeThatCopiesABuilderSkillIsNotPushed`, `TestAnEmptySkillFileIsNotACopy` |
+| Evidence names the builder's skill list, and evidence without skills is unchanged | `TestEvidenceNamesTheBuilderSkills`, `TestEvidenceWithoutSkillsIsUnchanged` |
+| The evaluation allowance and the request cap are counted per issue text; a job from before keeps its old key; drafting and building share the cap | `TestAllowanceAndCapAreKeyedByIssueDigest`, `TestAJobWithoutIssueDigestKeepsItsCriteriaKey`, `TestDraftingAndBuildingShareTheRequestCap` |
+| `baseline` is draft metadata: it is stripped before the suite is frozen, and an unknown value is refused | `TestParseDraftStripsBaseline`, `TestParseDraftRefusesAnUnknownBaseline` |
+| A baseline run reports every check, and a check whose result differs from its expectation is flagged, never dropped | `TestCompareBaselineFlags`, `TestBaselineAgainstTheDemoBase` |
+| The reviewer's task has the suite format and no code, and carries the earlier draft and the person's note when redrafting | `TestTaskTextHasTheFormatAndNoCode`, `TestTaskTextCarriesTheEarlierDraftAndNote` |
+| A draft that names an actor the run spec lacks, an unsafe spec or preview address, or a sandbox network that is not proxy-only is refused | `TestValidateRefusesAnUnknownActor`, `TestDraftRefusesAnUnsafeSpecOrPreviewURL`, `TestDraftRefusesANetworkThatIsNotProxyOnly` |
+| The reviewer reaches the preview of the unchanged application and nothing else, and has no repository | `TestTheReviewerDraftsAgainstThePreview` |
+| `approve` without `--checks` drafts, shows one screen, and `--digest` approves exactly the stored draft | `TestApproveDraftsAndApprovesExactlyTheStoredDraft`, `TestDraftRoundTrip` |
+| The job is built on the commit the draft was made against, even if the branch has moved, and under the run spec the draft was made with, not another | `TestApproveBuildsOnTheDraftsBaseCommit`, `TestApprovingADraftUsesItsRunSpec`, `TestADraftIsNotApprovedUnderAnotherRunSpec` |
+| The draft files a person edits are the same draft; an edited draft with `baseline` fields is run against the unchanged application again, and one without them approves like a hand-written suite | `TestTheWrittenDraftFilesAreTheSameDraft`, `TestDraftYAMLRoundTrips`, `TestAnEditedDraftWithBaselinesIsRunAgainstTheBase`, `TestAnEditedDraftWithoutBaselinesApprovesLikeAHandWrittenSuite` |
+| `--redraft` is refused once the request cap is used, before the reviewer is asked | `TestRedraftIsRefusedOnceTheCapIsUsed` |
+| A draft that does not parse is refused and nothing is approved | `TestADraftThatDoesNotParseIsRefused` |
+| The builder's criteria carry the interface notes and none of the checks | `TestTheBuilderSeesTheNotesButNotTheChecks` |
+| `serve` lists Linear issues without a job by their Linear ID | `TestServeListsLinearIssuesWithoutAJob` |
+
 ## The whole slice
 
 `TestDemoEndToEnd` runs the demo three times in a row on a real container runtime and then asks the gate from a separate command. It is the milestone 1 exit test. In CI it runs on Linux with Docker.

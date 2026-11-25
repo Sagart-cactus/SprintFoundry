@@ -546,7 +546,7 @@ func listWaiting(ctx context.Context, store *postgres.Store, client *github.Clie
 		}
 		for _, i := range issues {
 			if !have[fmt.Sprintf("%s#%d", r.Repository, i.Number)] {
-				say("Waiting for approval: %s#%d %q (sprintfoundry approve --repo %s --issue %d --checks ...)", repo, i.Number, i.Title, repo, i.Number)
+				say("Waiting for approval: %s#%d %q (sprintfoundry approve --repo %s --issue %d)", repo, i.Number, i.Title, repo, i.Number)
 			}
 		}
 	}
@@ -560,7 +560,7 @@ func listWaiting(ctx context.Context, store *postgres.Store, client *github.Clie
 	}
 	for _, i := range issues {
 		if !have[i.ID] {
-			say("Waiting for approval: Linear %s %q (sprintfoundry approve --repo OWNER/NAME --linear %s --checks ...)", i.Identifier, i.Title, i.Identifier)
+			say("Waiting for approval: Linear %s %q (sprintfoundry approve --repo OWNER/NAME --linear %s)", i.Identifier, i.Title, i.Identifier)
 		}
 	}
 }

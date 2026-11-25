@@ -1,6 +1,6 @@
 # 0011: Agent roles, skills per role, and checks a reviewer drafts
 
-Status: proposed on 25 November 2026. Needs the owner's approval before any code.
+Status: proposed on 25 November 2026, built in milestone 5 (`internal/skills`, `internal/agent/reviewer`, `cmd/sprintfoundry/skills.go`, `cmd/sprintfoundry/draft.go`).
 
 ## Intent
 
@@ -138,6 +138,12 @@ A draft is stored by its digest when it is shown, so the second `approve` call a
 - The deterministic archive format for skills and its digest.
 - Storage: a skills registry table and per-job skill lists, following 0005 and 0009.
 - How browser checks are drafted: the reviewer can fetch pages over HTTP; the check runner's headless browser reports what is visible during the baseline run, which is how a drafted browser check is validated.
+
+## Decisions made while building
+
+- **Skills are copied to both paths.** The Codex docs name both `~/.agents/skills` and `~/.codex/skills` as places it reads user skills, and the version SprintFoundry pins does not make clear which one wins. SprintFoundry copies each frozen skill to both, under the sandbox's home directory, before the agent starts. The cost is one more copy of a small folder. The gain is that a change in which path Codex reads cannot silently drop a role's skills. Neither path is inside the repository checkout, so neither can reach the patch.
+- **A skill is a folder with no Git data.** A skill that holds a `.git` entry is refused, because a nested repository could carry history the operator never looked at.
+- **A skill that holds a key or token is refused** at registration, whichever role it is for.
 
 ## Consequences
 
