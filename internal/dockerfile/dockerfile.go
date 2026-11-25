@@ -89,21 +89,37 @@ func Check(content []byte, allowedBases []string) error {
 			}
 			continue
 		}
-		// Join continuation lines as the builder does: empty lines and
-		// comment lines inside a continued instruction are skipped, and the
-		// instruction goes on with the next line that has text.
-		// A line continues when it ends in a backslash followed by nothing
-		// but spaces and tabs, as the builder decides.
-		for strings.HasSuffix(line, "\\") && i+1 < len(lines) {
-			i++
-			next := trimBlanks(lines[i])
-			if next == "" || strings.HasPrefix(next, "#") {
-				continue
+		// Join continuation lines exactly as the builder does. A line
+		// continues when it ends in a backslash followed by nothing but
+		// spaces and tabs. The backslash and those are removed and the next
+		// line with text is appended as it is: no space is added and its
+		// leading blanks are kept, so a word split at the break stays one
+		// word. Empty lines and comment lines inside a continued instruction
+		// are skipped.
+		line = strings.TrimLeft(lines[i], " \t")
+		for {
+			body, continued := cutContinuation(line)
+			if !continued {
+				break
 			}
-			line = trimBlanks(strings.TrimSuffix(line, "\\")) + " " + next
+			line = body
+			for i+1 < len(lines) {
+				i++
+				if next := trimBlanks(lines[i]); next == "" || strings.HasPrefix(next, "#") {
+					continue
+				}
+				line += lines[i]
+				break
+			}
+			if line == body {
+				break // the file ended inside the continuation
+			}
+		}
+		fields := strings.FieldsFunc(line, isBlank)
+		if len(fields) == 0 {
+			continue // a lone backslash at the end of the file
 		}
 		sawInstruction = true
-		fields := strings.FieldsFunc(line, isBlank)
 		keyword := strings.ToUpper(fields[0])
 		args := fields[1:]
 		if keyword == "ONBUILD" && len(args) > 0 {
@@ -204,6 +220,16 @@ func isBlank(r rune) bool { return r == ' ' || r == '\t' }
 
 // trimBlanks removes spaces and tabs around a line.
 func trimBlanks(s string) string { return strings.Trim(s, " \t") }
+
+// cutContinuation removes a trailing backslash and the spaces and tabs
+// after it, and reports whether there was one.
+func cutContinuation(line string) (string, bool) {
+	trimmed := strings.TrimRight(line, " \t")
+	if !strings.HasSuffix(trimmed, "\\") {
+		return line, false
+	}
+	return strings.TrimSuffix(trimmed, "\\"), true
+}
 
 // splitFlags separates the leading --flags of an instruction from the rest.
 func splitFlags(args []string) (flags, rest []string) {

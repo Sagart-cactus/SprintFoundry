@@ -32,6 +32,9 @@ func TestCheckAllowsOrdinaryDockerfiles(t *testing.T) {
 			"HEALTHCHECK --interval=30s CMD true\nonbuild run true\nUSER 65532\nCMD [\"serve\"]\nENTRYPOINT [\"python\", \"/srv/app.py\"]\n",
 		"non-ASCII text in a label": "FROM " + python + "\nLABEL org.example.title=\"Fakturaübersicht für Café Zoë\"\r\nRUN true\r\n",
 		"blanks after a backslash":  "FROM " + python + "\nRUN echo one && \\ \t \n\techo two\n",
+		"space before the break":    "FROM " + python + "\nRUN apt-get update && \\\n    apt-get install -y curl\n",
+		"space after the break":     "FROM " + python + "\nRUN apt-get update &&\\\n apt-get install -y curl\n",
+		"a lone backslash":          "FROM " + python + "\nRUN true\n\\",
 		"local ADD":                 "FROM " + python + "\nADD vendor.tar.gz /opt/\n",
 	}
 	for name, content := range ok {
@@ -94,6 +97,10 @@ func TestCheckRefusesWhatReachesOutsideTheBuild(t *testing.T) {
 		"an unpinned base hidden after a no-break space":  {"FROM " + python + "\nRUN true \\\u00a0\nFROM evil.example/x\n", "U+00A0"},
 		"a zero-width space":                              {"FROM " + python + "\nRUN\u200b --mount=type=cache,target=/c true\n", "U+200B"},
 		"invalid UTF-8":                                   {"FROM " + python + "\nLABEL x=\xff\n", "not valid UTF-8"},
+		"a cache mount split at a continuation":           {"FROM " + python + "\nRUN --mount=type=tmpfs,target=/t,\\\ntype=cache,target=/c/x true\n", "must name its type once"},
+		"a base image split at a continuation":            {"FROM scratch\\\ny/x\n", "not in the run spec's list"},
+		"a URL split at a continuation":                   {"FROM " + python + "\nADD https:\\\n//example.com/ /x\n", "from the network"},
+		"a lone backslash at the end":                     {"FROM " + python + "\nRUN --mount=type=cache,target=/c true \\", `mount type "cache"`},
 		"a here-document":                                 {"FROM " + python + "\nRUN <<EOF\necho hi\nEOF\n", "here-document"},
 		"RUN with an ssh mount":                           {"FROM " + python + "\nRUN --mount=type=ssh git clone git@github.com:x/y\n", `mount type "ssh"`},
 		"RUN with a mount from another image":             {"FROM " + python + "\nRUN --mount=type=bind,from=evil.example/x,target=/x true\n", "from outside this build"},
