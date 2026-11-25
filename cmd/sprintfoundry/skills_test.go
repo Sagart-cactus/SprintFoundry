@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/sagart-cactus/sprintfoundry/internal/controller"
 	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres/pgtest"
@@ -108,6 +110,92 @@ func TestSkillsAddRefusesASkillHoldingAKey(t *testing.T) {
 	}
 	if rows, _ := store.RegisteredSkills(context.Background()); len(rows) != 0 {
 		t.Errorf("a refused skill was stored: %v", rows)
+	}
+}
+
+// The Linear key in use is the trimmed value, so a skill that holds it is
+// refused although the variable has white space around it.
+func TestSkillsAddRefusesTheTrimmedLinearKey(t *testing.T) {
+	store := useSkillStore(t)
+	t.Setenv("LINEAR_API_KEY", "  lin_api_trimmed\n")
+	dir := writeSkill(t, filepath.Join(t.TempDir(), "leaky"), "leaky", "Log in with lin_api_trimmed.")
+	if code, _, errs := runSkills("add", "--role", "builder", "--from", dir); code != 1 || !strings.Contains(errs, "LINEAR_API_KEY") {
+		t.Fatalf("exit = %d, want 1 naming the Linear key: %s", code, errs)
+	}
+	if rows, _ := store.RegisteredSkills(context.Background()); len(rows) != 0 {
+		t.Errorf("a refused skill was stored: %v", rows)
+	}
+}
+
+// A secret this shell does not have cannot be checked at registration. The
+// skill is registered, with a warning naming each secret not checked.
+func TestSkillsAddWarnsForSecretsItCannotCheck(t *testing.T) {
+	store := useSkillStore(t)
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("LINEAR_API_KEY", " ")
+	t.Setenv("PATH", t.TempDir()) // no gh
+	dir := writeSkill(t, filepath.Join(t.TempDir(), "plain"), "plain", "Keep commits small.")
+	code, _, errs := runSkills("add", "--role", "reviewer", "--from", dir)
+	if code != 0 {
+		t.Fatalf("exit = %d: %s", code, errs)
+	}
+	for _, kind := range []string{secretModelKey, secretGHToken, secretLinear} {
+		if !strings.Contains(errs, kind) {
+			t.Errorf("the warning does not name %q:\n%s", kind, errs)
+		}
+	}
+	if rows, _ := store.RegisteredSkills(context.Background()); len(rows) != 1 {
+		t.Errorf("registry: %v", rows)
+	}
+
+	t.Setenv("OPENAI_API_KEY", "sk-set")
+	t.Setenv("LINEAR_API_KEY", "lin_api_set")
+	if _, _, errs := runSkills("add", "--role", "reviewer", "--from", dir); strings.Contains(errs, secretModelKey) || strings.Contains(errs, secretLinear) || !strings.Contains(errs, secretGHToken) {
+		t.Errorf("with both keys set, the warning should name only the gh token:\n%s", errs)
+	}
+}
+
+// A builder skill is checked again when a job starts, against the secrets
+// serve runs with. One that holds a secret stops the job for a person; the
+// reason names the kind of secret, never its value.
+func TestAJobWhoseBuilderSkillHoldsASecretGoesToAPerson(t *testing.T) {
+	store := useSkillStore(t)
+	ctx := context.Background()
+	freeze := func(body string) postgres.Job {
+		t.Helper()
+		sk, err := skills.Load(writeSkill(t, filepath.Join(t.TempDir(), "notes"), "notes", body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutSkill(ctx, postgres.RoleBuilder, "", sk); err != nil {
+			t.Fatal(err)
+		}
+		digest, err := store.FreezeSkillList(ctx, postgres.SkillList{{Name: sk.Name, Digest: sk.Digest}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return postgres.Job{ID: "job-1-abc", BuilderSkills: digest}
+	}
+	t.Setenv("LINEAR_API_KEY", "lin_api_serve")
+	secrets := []skillSecret{modelKeySecret("sk-proxy-key\n"), ghTokenSecret("gho_servetoken"), linearKeySecret()}
+
+	if list, _, err := jobBuilderSkills(ctx, store, freeze("Prefer small functions."), secrets...); err != nil || len(list) != 1 {
+		t.Fatalf("a clean skill: %v %v", list, err)
+	}
+	for kind, value := range map[string]string{secretModelKey: "sk-proxy-key", secretGHToken: "gho_servetoken", secretLinear: "lin_api_serve"} {
+		_, _, err := jobBuilderSkills(ctx, store, freeze("Use "+value+" to call the API."), secrets...)
+		if !errors.Is(err, controller.ErrPermanent) {
+			t.Errorf("%s: err = %v, want a permanent error", kind, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), kind) || strings.Contains(err.Error(), value) {
+			t.Errorf("the reason should name %q and never the value: %v", kind, err)
+		}
+	}
+	// linearKeySecret reads the variable when it is called.
+	t.Setenv("LINEAR_API_KEY", "")
+	if _, _, err := jobBuilderSkills(ctx, store, freeze("Nothing secret here."), modelKeySecret("sk-proxy-key"), linearKeySecret()); err != nil {
+		t.Errorf("no Linear key set: %v", err)
 	}
 }
 

@@ -485,8 +485,9 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 			}
 			log := func(format string, args ...any) { say("["+job.ID+"] "+format, args...) }
 			// The skills frozen with the job; a job approved without any
-			// has none.
-			builderSkills, skillBlobs, err := controller.LoadSkills(ctx, env.store, job.BuilderSkills)
+			// has none. None may hold a secret this job runs with.
+			builderSkills, skillBlobs, err := jobBuilderSkills(ctx, env.store, job,
+				modelKeySecret(key), ghTokenSecret(token), linearKeySecret())
 			if err != nil {
 				return controller.JobDeps{}, controller.JobSettings{}, err
 			}
@@ -519,6 +520,25 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	return 0
+}
+
+// jobBuilderSkills loads the builder skills frozen with a job. A skill that
+// holds one of the secrets the job runs with is never given to the builder:
+// the job goes to a person, with the kind of secret but never its value.
+func jobBuilderSkills(ctx context.Context, store controller.SkillSource, job postgres.Job, secrets ...skillSecret) ([]skills.Skill, map[string]string, error) {
+	list, blobs, err := controller.LoadSkills(ctx, store, job.BuilderSkills)
+	if err != nil {
+		return nil, nil, err
+	}
+	name, kind, err := skillHoldingSecret(list, secrets...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kind != "" {
+		return nil, nil, fmt.Errorf("%w: builder skill %s of job %s holds a secret (%s), so the builder was not started; remove the secret from the skill",
+			controller.ErrPermanent, printable(name), job.ID, kind)
+	}
+	return list, blobs, nil
 }
 
 // listWaiting shows labelled issues that have no job yet: GitHub issues of

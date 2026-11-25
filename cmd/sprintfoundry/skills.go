@@ -125,7 +125,7 @@ func skillsAdd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	if err := refuseSecrets(ctx, sk); err != nil {
+	if err := refuseSecrets(ctx, sk, stderr); err != nil {
 		return fail(err)
 	}
 	if *role == postgres.RoleBuilder {
@@ -232,28 +232,73 @@ func shortDigest(d string) string {
 	return d
 }
 
-// refuseSecrets refuses a skill that holds a secret the operator has: it
-// would be handed to an agent, or shown to people who read the skill.
-// The error names the kind of secret, never its value.
-func refuseSecrets(ctx context.Context, sk skills.Skill) error {
-	type secret struct{ kind, value string }
-	found := []secret{
-		{"OPENAI_API_KEY", os.Getenv("OPENAI_API_KEY")},
-		{linear.KeyEnv, os.Getenv(linear.KeyEnv)},
+// skillSecret is a secret no skill may hold: a skill is handed to an agent,
+// and shown to people who read it. Kind names the secret in messages; its
+// value is never shown.
+type skillSecret struct{ kind, value string }
+
+// The kinds of secret a skill is checked against.
+const (
+	secretModelKey = "the model key (OPENAI_API_KEY)"
+	secretGHToken  = "the GitHub token of gh"
+	secretLinear   = "the Linear key (" + linear.KeyEnv + ")"
+)
+
+// modelKeySecret, ghTokenSecret and linearKeySecret are the secrets as they
+// are used. White space around a value is no part of the secret, so the
+// trimmed value is searched for: it is found inside the untrimmed one too.
+func modelKeySecret(key string) skillSecret  { return skillSecret{secretModelKey, key} }
+func ghTokenSecret(token string) skillSecret { return skillSecret{secretGHToken, token} }
+func linearKeySecret() skillSecret           { return skillSecret{secretLinear, os.Getenv(linear.KeyEnv)} }
+
+// skillHoldingSecret returns the first skill that holds one of the secrets,
+// and the kind of that secret. A secret that is not set is skipped. An
+// archive that cannot be read is an error, never a clean skill.
+func skillHoldingSecret(list []skills.Skill, secrets ...skillSecret) (name, kind string, err error) {
+	for _, sk := range list {
+		for _, s := range secrets {
+			has, err := sk.Contains(strings.TrimSpace(s.value))
+			if err != nil {
+				return "", "", fmt.Errorf("check skill %s for secrets: %w", printable(sk.Name), err)
+			}
+			if has {
+				return sk.Name, s.kind, nil
+			}
+		}
 	}
+	return "", "", nil
+}
+
+// refuseSecrets refuses a skill that holds a secret the operator has here.
+// A secret this process cannot see is not checked now, so it says so on
+// warn; serve and approve check every skill again against the secrets they
+// use before it reaches a sandbox. The error names the kind of secret,
+// never its value.
+func refuseSecrets(ctx context.Context, sk skills.Skill, warn io.Writer) error {
+	secrets := []skillSecret{modelKeySecret(os.Getenv("OPENAI_API_KEY")), linearKeySecret()}
 	ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if token, err := github.TokenFromGH(ghCtx); err == nil {
-		found = append(found, secret{"the GitHub token of gh", token})
+		secrets = append(secrets, ghTokenSecret(token))
+	} else {
+		secrets = append(secrets, ghTokenSecret(""))
 	}
-	for _, s := range found {
-		has, err := sk.Contains(s.value)
-		if err != nil {
-			return fmt.Errorf("check skill %s for secrets: %w", printable(sk.Name), err)
+	var unchecked []string
+	for _, s := range secrets {
+		if strings.TrimSpace(s.value) == "" {
+			unchecked = append(unchecked, s.kind)
 		}
-		if has {
-			return fmt.Errorf("skill %s holds a secret (%s) and was not registered; remove it from the skill", printable(sk.Name), s.kind)
-		}
+	}
+	if len(unchecked) > 0 {
+		fmt.Fprintf(warn, "Warning: skill %s was not checked for these secrets, which this shell does not have: %s. "+
+			"It is checked again against the secrets in use before it reaches an agent.\n", printable(sk.Name), strings.Join(unchecked, ", "))
+	}
+	_, kind, err := skillHoldingSecret([]skills.Skill{sk}, secrets...)
+	if err != nil {
+		return err
+	}
+	if kind != "" {
+		return fmt.Errorf("skill %s holds a secret (%s) and was not registered; remove it from the skill", printable(sk.Name), kind)
 	}
 	return nil
 }

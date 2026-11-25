@@ -43,6 +43,8 @@ type approveRemote interface {
 	branchHead(ctx context.Context, repo, branch string) (string, string, error)
 	// fetch copies a commit of repo into the controller's bare store.
 	fetch(ctx context.Context, storeDir, repo, commit string) error
+	// ghToken is the GitHub token it uses: a secret no skill may hold.
+	ghToken() string
 }
 
 // approveRemoteWith connects to GitHub with the operator's `gh` login.
@@ -98,6 +100,8 @@ func (r *githubRemote) branchHead(ctx context.Context, repo, branch string) (str
 	}
 	return branch, head, nil
 }
+
+func (r *githubRemote) ghToken() string { return r.token }
 
 func (r *githubRemote) fetch(ctx context.Context, storeDir, repo, commit string) error {
 	return github.Fetch(ctx, storeDir, repo, commit, r.token)
@@ -562,6 +566,17 @@ func (a *approval) draftByReviewer(ctx context.Context, rs reviewerSettings, pre
 	if err != nil {
 		return 0, err
 	}
+	reviewerSkills, _, err := controller.LoadSkills(ctx, a.env.store, b.reviewerSkills)
+	if err != nil {
+		return 0, err
+	}
+	name, kind, err := skillHoldingSecret(reviewerSkills, modelKeySecret(rs.key), ghTokenSecret(a.remote.ghToken()), linearKeySecret())
+	if err != nil {
+		return 0, err
+	}
+	if kind != "" {
+		return 0, fmt.Errorf("reviewer skill %s holds a secret (%s), so nothing was drafted; remove the secret from the skill", printable(name), kind)
+	}
 	// The reviewer's requests come from the pool the builder also draws on.
 	// They are reserved before anything is built or asked of a model.
 	if err := a.env.store.ReserveRequests(ctx, a.repository, a.issueDigest, int(rs.maxRequests), rs.requestCap); err != nil {
@@ -572,10 +587,6 @@ func (a *approval) draftByReviewer(ctx context.Context, rs reviewerSettings, pre
 		return 0, err
 	}
 	image, err := a.buildBase(ctx, b)
-	if err != nil {
-		return 0, err
-	}
-	reviewerSkills, _, err := controller.LoadSkills(ctx, a.env.store, b.reviewerSkills)
 	if err != nil {
 		return 0, err
 	}

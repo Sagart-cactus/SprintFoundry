@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	headA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	headB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	fakeGHToken = "gho_fake-token-for-tests"
+	headA       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	headB       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
 // fakeRemote stands in for GitHub: one open issue, and a branch whose head a
@@ -45,6 +46,8 @@ func (f *fakeRemote) branchHead(_ context.Context, _, branch string) (string, st
 	}
 	return branch, f.head, nil
 }
+
+func (f *fakeRemote) ghToken() string { return fakeGHToken }
 
 func (f *fakeRemote) fetch(_ context.Context, _, _, commit string) error {
 	f.fetched = append(f.fetched, commit)
@@ -475,6 +478,37 @@ func TestRedraftIsRefusedOnceTheCapIsUsed(t *testing.T) {
 	// The builder draws on the same pool: 80 of 100 are reserved.
 	if err := w.store.ReserveRequests(context.Background(), "github.com/o/r", postgres.Digest([]byte("# Export invoices\n\nAs an owner I can export my invoices as CSV.\n")), 21, 100); !errors.Is(err, postgres.ErrRequestCapUsed) {
 		t.Errorf("21 more requests: %v", err)
+	}
+}
+
+// A reviewer skill is checked again before a draft, against the secrets
+// approve runs with. One that holds a secret stops the draft before any
+// request is reserved, any image is built or the reviewer starts.
+func TestADraftIsRefusedWhenAReviewerSkillHoldsASecret(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("LINEAR_API_KEY", " lin_api_approve\n")
+	for kind, value := range map[string]string{secretModelKey: "sk-test-not-a-key", secretGHToken: fakeGHToken, secretLinear: "lin_api_approve"} {
+		w := useApproveWorld(t)
+		sk, err := skills.Load(writeSkill(t, filepath.Join(t.TempDir(), "api-testing"), "api-testing", "Log in with "+value+"."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.store.PutSkill(ctx, postgres.RoleReviewer, "", sk); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errs := runApprove("--repo", "o/r", "--issue", "12", "--runspec", demoRunSpec(), "--request-cap", "40")
+		if code != 1 || !strings.Contains(errs, kind) || !strings.Contains(errs, "nothing was drafted") {
+			t.Errorf("%s: exit %d\n%s\n%s", kind, code, out, errs)
+		}
+		if strings.Contains(out+errs, value) {
+			t.Errorf("%s: the value was shown:\n%s\n%s", kind, out, errs)
+		}
+		if len(w.drafts) != 0 || len(w.built) != 0 {
+			t.Errorf("%s: reviewer called %d times, builds %v", kind, len(w.drafts), w.built)
+		}
+		if err := w.store.ReserveRequests(ctx, "github.com/o/r", postgres.Digest([]byte("# Export invoices\n\nAs an owner I can export my invoices as CSV.\n")), 40, 40); err != nil {
+			t.Errorf("%s: requests were reserved: %v", kind, err)
+		}
 	}
 }
 

@@ -86,7 +86,7 @@ Checks on registration: the `SKILL.md` front matter is valid; names are unique p
 
 **What the builder must never see.** Builder skills are the operator's text and are visible to the builder, so they must not carry checks or secrets. SprintFoundry cannot tell in general whether a skill gives away a check (matching expected values would flag ordinary strings such as "/invoices"), so it does not try: `skills add --role builder` says plainly that the builder reads everything in the skill, and the reviewer, which drafts the checks, never sees builder skills. What SprintFoundry does enforce:
 
-- at registration, a skill that contains the value of the model key, the `gh` token or the Linear key is refused;
+- at registration, and again before a skill reaches a sandbox, a skill that contains the value of the model key, the `gh` token or the Linear key is refused;
 - a builder patch that adds a file identical (by Git blob) to a file of one of the job's skills goes to a person, like a protected path, so a skill does not end up in the code without someone deciding it should.
 
 ### Drafting checks
@@ -144,6 +144,7 @@ A draft is stored by its digest when it is shown, so the second `approve` call a
 - **Skills are copied to both paths.** The Codex docs name both `~/.agents/skills` and `~/.codex/skills` as places it reads user skills, and the version SprintFoundry pins does not make clear which one wins. SprintFoundry copies each frozen skill to both, under the sandbox's home directory, before the agent starts. The cost is one more copy of a small folder. The gain is that a change in which path Codex reads cannot silently drop a role's skills. Neither path is inside the repository checkout, so neither can reach the patch.
 - **A skill is a folder with no Git data.** A skill that holds a `.git` entry is refused, because a nested repository could carry history the operator never looked at.
 - **A skill that holds a key or token is refused** at registration, whichever role it is for.
+- **Skills are checked for secrets again where the secrets are known.** `skills add` can only check the secrets its own shell has; it names each one it could not check (a key that is not set, or no `gh` login) and registers the skill. `serve` checks the job's builder skills against the model key the proxy uses, its `gh` token and the Linear key (trimmed) when set, before the builder starts; a match sends the job to a person. `approve` checks the reviewer skills against the same secrets before a draft reserves requests or builds anything; a match stops the draft. Every message names the kind of secret, never its value.
 - **A build may not use a cache mount.** `RUN --mount=type=cache` keeps its files from one build for the next in the container runtime's storage, which every build shares. A candidate's build could then plant files that the build of the unchanged application picks up, so the preview the reviewer explores and the baseline run would test the candidate's files, not the base; one candidate could also reach another. Builds already run without network, so a cache only saves time. The Dockerfile check refuses a cache mount in every build and says why; bind mounts from earlier stages of the same build and tmpfs mounts stay allowed.
 
 ## Consequences
