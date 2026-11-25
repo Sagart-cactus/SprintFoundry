@@ -20,6 +20,17 @@ import (
 // ErrRefused is returned for a Dockerfile the controller will not build.
 var ErrRefused = errors.New("dockerfile: refused")
 
+// instructions are the Dockerfile instructions the check knows. Any other
+// keyword is refused.
+var instructions = map[string]bool{
+	"FROM": true, "RUN": true, "CMD": true, "LABEL": true, "EXPOSE": true, "ENV": true, "ADD": true, "COPY": true,
+	"ENTRYPOINT": true, "VOLUME": true, "USER": true, "WORKDIR": true, "ARG": true, "ONBUILD": true,
+	"STOPSIGNAL": true, "HEALTHCHECK": true, "SHELL": true, "MAINTAINER": true,
+}
+
+// printable keeps a refused word on one line of the message.
+func printable(s string) string { return strconv.QuoteToASCII(s) }
+
 var (
 	directive = regexp.MustCompile(`^#\s*([A-Za-z]+)\s*=`)
 	stageName = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
@@ -57,12 +68,13 @@ func Check(content []byte, allowedBases []string) error {
 			}
 			continue
 		}
-		// Join continuation lines. Comment lines inside a continued
-		// instruction are dropped, as the builder does.
+		// Join continuation lines as the builder does: empty lines and
+		// comment lines inside a continued instruction are skipped, and the
+		// instruction goes on with the next line that has text.
 		for strings.HasSuffix(line, "\\") && i+1 < len(lines) {
 			i++
 			next := strings.TrimSpace(lines[i])
-			if strings.HasPrefix(next, "#") {
+			if next == "" || strings.HasPrefix(next, "#") {
 				continue
 			}
 			line = strings.TrimSpace(strings.TrimSuffix(line, "\\")) + " " + next
@@ -74,15 +86,31 @@ func Check(content []byte, allowedBases []string) error {
 		if keyword == "ONBUILD" && len(args) > 0 {
 			keyword, args = strings.ToUpper(args[0]), args[1:]
 		}
+		// A line the check cannot place is refused, never skipped: the
+		// builder may read it as part of an instruction.
+		if !instructions[keyword] || keyword == "ONBUILD" {
+			return refuse(start, "%s is not a Dockerfile instruction this check knows", printable(fields[0]))
+		}
 		flags, rest := splitFlags(args)
+		// The builder removes quotes and backslashes from a flag and expands
+		// build arguments in it before it reads it, so --mount="type=cache"
+		// or --mount=$X can be a cache mount. This check does neither: it
+		// refuses any flag that needs them, rather than read it differently.
+		for _, f := range flags {
+			if strings.ContainsAny(f, "\"'\\$") {
+				return refuse(start, "%s flag %s holds a quote, a backslash or a variable, which this check does not read the way the builder does", keyword, printable(f))
+			}
+		}
+		// A here-document's lines are not instructions, and this check
+		// cannot tell where one ends.
+		for _, a := range rest {
+			if strings.HasPrefix(a, "<<") {
+				return refuse(start, "%s with a here-document is not allowed", keyword)
+			}
+		}
 
 		switch keyword {
 		case "FROM":
-			for _, f := range flags {
-				if strings.Contains(f, "$") {
-					return refuse(start, "FROM flag %q uses a variable", f)
-				}
-			}
 			if len(rest) == 0 {
 				return refuse(start, "FROM names no image")
 			}
@@ -109,21 +137,19 @@ func Check(content []byte, allowedBases []string) error {
 			}
 			if keyword == "ADD" {
 				for _, src := range rest {
-					lower := strings.ToLower(src)
-					if strings.Contains(lower, "://") || strings.HasPrefix(lower, "git@") {
+					// The builder expands variables in a source and removes
+					// quotes and backslashes from it.
+					if strings.Contains(src, "$") {
+						return refuse(start, "ADD source %s uses a variable, so it cannot be checked", printable(src))
+					}
+					lower := strings.ToLower(strings.NewReplacer(`"`, "", "'", "", `\`, "").Replace(src))
+					if strings.Contains(lower, "://") || strings.HasPrefix(lower, "git@") || strings.HasPrefix(lower, "[git@") {
 						return refuse(start, "ADD fetches %q from the network", src)
 					}
 				}
 			}
 		case "RUN":
 			for _, f := range flags {
-				// The builder removes quotes and backslashes from a flag
-				// before it reads it, so --mount="type=cache,..." is a cache
-				// mount. This check does not apply those rules: it refuses
-				// any flag that holds one, rather than read it differently.
-				if strings.ContainsAny(f, "\"'\\") {
-					return refuse(start, "RUN flag %s holds a quote or a backslash, which this check does not read the way the builder does", f)
-				}
 				switch {
 				case strings.HasPrefix(f, "--network="):
 					if v := strings.TrimPrefix(f, "--network="); v != "none" && v != "default" {
@@ -135,6 +161,10 @@ func Check(content []byte, allowedBases []string) error {
 					if err := checkMount(strings.TrimPrefix(f, "--mount="), stages, stageCount); err != nil {
 						return refuse(start, "RUN --mount: %v", err)
 					}
+				default:
+					// A flag the check does not know is refused, not passed
+					// to a builder that might read it.
+					return refuse(start, "RUN flag %s is not allowed", printable(f))
 				}
 			}
 		}
