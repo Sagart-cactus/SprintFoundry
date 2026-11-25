@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,8 +82,17 @@ func TestLoadRefuses(t *testing.T) {
 			write(t, dir, "big.bin", make([]byte, 5*1024*1024+1))
 		},
 		"51 files": func(t *testing.T, dir string) {
-			for i := 0; i < 50; i++ {
-				write(t, dir, filepath.Join("f", string(rune('a'+i/26))+string(rune('a'+i%26))), []byte("x"))
+			fillFiles(t, dir, 51)
+		},
+		".git directory": func(t *testing.T, dir string) {
+			write(t, dir, ".git/config", []byte("[core]\n"))
+		},
+		".git file": func(t *testing.T, dir string) {
+			write(t, dir, "sub/.git", []byte("gitdir: ../x\n"))
+		},
+		"empty nested .git directory": func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, "a", "b", ".git"), 0o755); err != nil {
+				t.Fatal(err)
 			}
 		},
 		"invalid UTF-8 in md": func(t *testing.T, dir string) {
@@ -102,6 +112,9 @@ func TestLoadRefuses(t *testing.T) {
 			_, err := Load(dir)
 			if !errors.Is(err, ErrInvalid) {
 				t.Fatalf("got %v, want ErrInvalid", err)
+			}
+			if strings.Contains(name, ".git") && !strings.Contains(err.Error(), ".git") {
+				t.Fatalf("message %q does not name the path", err)
 			}
 		})
 	}
@@ -159,5 +172,40 @@ func TestFileBlobsMatchGit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// fillFiles makes dir hold exactly n files, SKILL.md included.
+func fillFiles(t *testing.T, dir string, n int) {
+	t.Helper()
+	write(t, dir, "SKILL.md", []byte(goodMD))
+	for i := 1; i < n; i++ {
+		write(t, dir, filepath.Join("f", "file"+strconv.Itoa(i)), []byte("x"))
+	}
+}
+
+func TestLoadFileCountLimit(t *testing.T) {
+	dir := t.TempDir()
+	fillFiles(t, dir, 50)
+	if _, err := Load(dir); err != nil {
+		t.Fatalf("50 files: %v", err)
+	}
+	write(t, dir, "f/one-more", []byte("x"))
+	if _, err := Load(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("51 files: got %v", err)
+	}
+}
+
+func TestLoadSizeLimit(t *testing.T) {
+	const limit = 5 * 1024 * 1024
+	dir := t.TempDir()
+	write(t, dir, "SKILL.md", []byte(goodMD))
+	write(t, dir, "big.bin", make([]byte, limit-len(goodMD)))
+	if _, err := Load(dir); err != nil {
+		t.Fatalf("exactly 5 MiB: %v", err)
+	}
+	write(t, dir, "big.bin", make([]byte, limit-len(goodMD)+1))
+	if _, err := Load(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("5 MiB + 1: got %v", err)
 	}
 }

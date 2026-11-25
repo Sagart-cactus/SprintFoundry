@@ -65,14 +65,17 @@ func Load(dir string) (Skill, error) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return nil
-		}
 		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if d.Name() == ".git" {
+			return invalid("%s is a git entry, which a skill must not carry", rel)
+		}
+		if d.IsDir() {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -210,6 +213,11 @@ func build(files []file) (Skill, error) {
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 	var skillMD []byte
 	for _, f := range files {
+		for _, part := range strings.Split(f.path, "/") {
+			if part == ".git" {
+				return Skill{}, invalid("%s is inside a git entry, which a skill must not carry", f.path)
+			}
+		}
 		if utf8.Valid(f.data) && !bytes.Contains(f.data, []byte{0}) {
 			for _, r := range string(f.data) {
 				if textsafe.Hidden(r) {
