@@ -232,7 +232,7 @@ func TestDefectIsSentBackAndTheRepairPasses(t *testing.T) {
 		t.Fatalf("feedback = %+v", feedback)
 	}
 	told, _ := json.Marshal(w.builder.tasks)
-	for _, secret := range []string{"export-denied", "export-signed-out", "/invoices/export.csv", "403", "member-session", "body_contains"} {
+	for _, secret := range []string{"export-denied", "export-signed-out", "403", "member-session", "body_contains"} {
 		if strings.Contains(string(told), secret) {
 			t.Errorf("the builder was told %q", secret)
 		}

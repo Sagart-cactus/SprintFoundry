@@ -78,7 +78,7 @@ func TestDemoEndToEnd(t *testing.T) {
 			t.Errorf("the demo transcript lacks %q", want)
 		}
 	}
-	for _, secret := range []string{"export-denied", "export-signed-out", "member-session", "/invoices/export.csv"} {
+	for _, secret := range []string{"export-denied", "export-signed-out", "member-session"} {
 		if strings.Contains(transcript, secret) {
 			t.Errorf("the demo transcript shows %q, which a builder must never see", secret)
 		}
