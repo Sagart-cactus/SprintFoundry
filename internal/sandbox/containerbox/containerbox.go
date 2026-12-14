@@ -296,6 +296,18 @@ func StartNetwork(ctx context.Context, cli container.CLI, runID string, cfg Prox
 	return n, nil
 }
 
+// Attach connects a running container to the internal network, so that
+// sandboxes on it can reach the container by name. It is for the preview of
+// the unchanged application the reviewer explores; never attach a container
+// that runs anything a builder wrote. Remove the container before Close: a
+// network that still has a member is not removed.
+func (n *Network) Attach(ctx context.Context, container string) error {
+	if err := n.cli.NetworkConnect(ctx, n.Internal, container); err != nil {
+		return fmt.Errorf("containerbox: attach %s: %w", container, err)
+	}
+	return nil
+}
+
 // ProxyLog returns the proxy's last log lines: one line per call, with the
 // method, the path and whether it was forwarded. Bodies are never logged.
 func (n *Network) ProxyLog(ctx context.Context, lines int) string {

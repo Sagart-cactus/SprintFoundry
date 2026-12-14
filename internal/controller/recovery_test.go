@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,7 @@ import (
 	"github.com/sagart-cactus/sprintfoundry/internal/runspec"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/signer"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres/pgtest"
 )
@@ -149,6 +151,10 @@ func childController() int {
 			if err != nil {
 				return controller.JobDeps{}, controller.JobSettings{}, err
 			}
+			_, skillBlobs, err := controller.LoadSkills(ctx, store, job.BuilderSkills)
+			if err != nil {
+				return controller.JobDeps{}, controller.JobSettings{}, err
+			}
 			var forge controller.Forge = &github.Repo{Client: &github.Client{Base: os.Getenv(envAPI), Token: "tok"}, Name: repoName, Token: "tok",
 				GitURL: filepath.Join(dir, "remote") + "/"}
 			fmt.Printf("HELD %s\n", job.ID)
@@ -195,7 +201,7 @@ func childController() int {
 			return deps, controller.JobSettings{
 				RequestsPerAttempt: 10, RequestCap: 100, MaxAttempts: 2, AutoPublish: os.Getenv(envAutoPublish) == "1",
 				Purpose: signer.PurposeDemo, ImageName: "github.com/o/r", DigestKind: evidence.ImageConfig,
-				RunnerImage: strings.Repeat("5", 64), NameKey: []byte("a controller secret of 32 bytes!"),
+				RunnerImage: strings.Repeat("5", 64), NameKey: []byte("a controller secret of 32 bytes!"), SkillBlobs: skillBlobs,
 			}, nil
 		},
 	}
@@ -445,9 +451,16 @@ func newScenario(t *testing.T, plan string) *scenario {
 	for _, issue := range []int{11, 12} {
 		criteria := append(demo.Criteria(), []byte(fmt.Sprintf("\n<!-- issue %d -->\n", issue))...)
 		job := postgres.Job{ID: fmt.Sprintf("job-%d", issue), Repository: "github.com/o/r", Issue: issue, Base: s.parent, BaseBranch: "main"}
+		if issue == 11 {
+			// One job has a builder skill (design 0011), the other none.
+			job.BuilderSkills = s.builderSkill(map[string]string{
+				"SKILL.md":        "---\nname: house-style\ndescription: How code is written here.\n---\n\nKeep functions short.\n",
+				"notes/naming.md": "Name things after what they do.\n",
+			})
+		}
 		if issue == 12 {
 			// One job comes from Linear (design 0010).
-			job.Source, job.Issue, job.IssueKey = postgres.SourceLinear, 0, "ENG-12"
+			job.Source, job.Issue, job.IssueKey, job.IssueUID = postgres.SourceLinear, 0, "ENG-12", "uid-12"
 		}
 		job.Inputs.CriteriaDigest, err = s.store.PutInput(ctx, "criteria", criteria)
 		if err != nil {
@@ -468,6 +481,82 @@ func newScenario(t *testing.T, plan string) *scenario {
 		s.jobs = append(s.jobs, job)
 	}
 	return s
+}
+
+// builderSkill registers a builder skill made of files for the scenario's
+// repository and returns the digest of the frozen list it resolves to, as
+// approval freezes it.
+func (s *scenario) builderSkill(files map[string]string) string {
+	s.t.Helper()
+	ctx := context.Background()
+	dir := s.t.TempDir()
+	for name, content := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			s.t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	sk, err := skills.Load(dir)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if err := s.store.PutSkill(ctx, postgres.RoleBuilder, "github.com/o/r", sk); err != nil {
+		s.t.Fatal(err)
+	}
+	list, err := s.store.ResolveSkills(ctx, postgres.RoleBuilder, "github.com/o/r")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	digest, err := s.store.FreezeSkillList(ctx, list)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return digest
+}
+
+// builderSkillsInEvidence returns, for every evidence statement of a job,
+// the builder skills digest it names ("" for none).
+func (s *scenario) builderSkillsInEvidence(jobID string) []string {
+	s.t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, s.db)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT envelope FROM sf_evidence WHERE run_id = $1 ORDER BY round`, jobID)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	envelopes, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var named []string
+	for _, raw := range envelopes {
+		var env signer.Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			s.t.Fatal(err)
+		}
+		payload, err := base64.StdEncoding.DecodeString(env.Payload)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		_, pred, err := evidence.ParseTestResult(payload)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		d, _ := pred.Config("builder-skills")
+		if v := d.Digest["sha256"]; v != "" {
+			named = append(named, "sha256:"+v)
+		} else {
+			named = append(named, "")
+		}
+	}
+	return named
 }
 
 // run says how one controller process runs.
@@ -622,12 +711,12 @@ func (s *scenario) checkPassed(label string, failures int) {
 		s.api.mu.Unlock()
 		// The builder's description, cleaned, with SprintFoundry's footer
 		// naming the job's own issue.
-		wantTitle := "Export only what the owner may see (`@alice`, refers to `#99`)"
+		wantTitle := "Export only what the owner may see (＠alice, refers to ＃99)"
 		own := "Closes #11."
 		if j.Source == postgres.SourceLinear {
 			own = "Fixes ENG-12\n"
 		}
-		if title != wantTitle || !strings.Contains(body, "for "+j.ID+".\n\nrefers to `#98` too.") || !strings.Contains(body, own) ||
+		if title != wantTitle || !strings.Contains(body, "for "+j.ID+".\n\nrefers to ＃98 too.") || !strings.Contains(body, own) ||
 			!strings.Contains(body, "Built by SprintFoundry with plan builder") {
 			s.t.Errorf("%s: %s: pull request %q\n%s", label, j.ID, title, body)
 		}
@@ -650,6 +739,11 @@ func (s *scenario) checkPassed(label string, failures int) {
 		for _, r := range rounds {
 			if r.Attempts > 2 {
 				s.t.Errorf("%s: %s round %d: %d builder attempts", label, j.ID, r.Number, r.Attempts)
+			}
+		}
+		for i, named := range s.builderSkillsInEvidence(j.ID) {
+			if named != j.BuilderSkills {
+				s.t.Errorf("%s: %s: evidence of round %d names builder skills %q, want %q", label, j.ID, i+1, named, j.BuilderSkills)
 			}
 		}
 		used, _ := s.store.EvaluationsUsed(ctx, j.Repository, j.Inputs.CriteriaDigest)
@@ -880,6 +974,40 @@ func TestApprovalDoesNotPublishAProtectedChange(t *testing.T) {
 		if b := s.branch(controller.BranchPrefix + j.ID); b != "" {
 			t.Errorf("%s: pushed %s", j.ID, b)
 		}
+	}
+}
+
+// A passing change that adds a file identical to one of the job's builder
+// skills goes to a person, even with approval to publish; a job whose
+// skills it does not copy is published as usual.
+func TestAChangeThatCopiesABuilderSkillIsNotPushed(t *testing.T) {
+	fixed, err := os.ReadFile(filepath.Join("..", "demo", "variants", "fixed", "app.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newScenario(t, "fixed:pass")
+	digest := s.builderSkill(map[string]string{
+		"SKILL.md":        "---\nname: export-recipe\ndescription: How an export is written.\n---\n\nSee the example.\n",
+		"examples/app.py": string(fixed),
+	})
+	s.sql(`UPDATE sf_jobs SET builder_skills = $1, publish_approved = true WHERE id = 'job-11'`, digest)
+	s.controller(run{})
+
+	job := s.job("job-11")
+	rounds, _ := s.store.Rounds(context.Background(), "job-11")
+	if len(rounds) != 1 || rounds[0].Outcome != "passed" {
+		t.Fatalf("job-11 rounds: %+v", rounds)
+	}
+	want := fmt.Sprintf("the checks passed, but the change adds files copied from the builder's skills %q; nothing was pushed, and a person must review commit %s",
+		[]string{"app.py"}, rounds[0].Commit[:19])
+	if job.State != postgres.JobNeedsOwner || job.Reason != want {
+		t.Errorf("job-11: %s (%s), want %s", job.State, job.Reason, want)
+	}
+	if b := s.branch(controller.BranchPrefix + "job-11"); b != "" {
+		t.Errorf("job-11: pushed %s", b)
+	}
+	if job := s.job("job-12"); job.State != postgres.JobPassed {
+		t.Errorf("job-12: %s (%s)", job.State, job.Reason)
 	}
 }
 

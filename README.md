@@ -83,15 +83,17 @@ Both use your `gh` login. The token stays with SprintFoundry and never reaches a
 
 ## Build from GitHub issues
 
-Label an issue `sprintfoundry`. Nothing happens until you approve it: read the text SprintFoundry would freeze as the criteria, then approve exactly that text with the check suite you wrote for it:
+Label an issue `sprintfoundry`. Nothing happens until you approve it. The first call drafts the checks and shows you everything on one screen, and a second call with `--digest` approves exactly what you saw:
 
 ```bash
-./sprintfoundry approve --repo owner/app --issue 42 --checks checks.yaml
+./sprintfoundry approve --repo owner/app --issue 42
 ```
 
 ```bash
-./sprintfoundry approve --repo owner/app --issue 42 --checks checks.yaml --digest sha256:...
+./sprintfoundry approve --repo owner/app --issue 42 --digest sha256:...
 ```
+
+You can still write the check suite yourself and pass it with `--checks checks.yaml`. A suite without `baseline` fields is approved as it always was: the first call shows the criteria and the skills, and the second call with `--digest` approves exactly that.
 
 Run the controller. It builds each approved issue with Codex CLI in a sandbox and checks every candidate on its exact image. Stop or kill it at any point; on the next start each job carries on from where it was:
 
@@ -111,7 +113,9 @@ A passing change waits for you: pushing it runs the repository's own CI on it. L
 
 A job that stopped because of errors, for example during an outage, can be queued again with `./sprintfoundry retry --job ID`. See `docs/design/0009-durable-controller.md`.
 
-The builder writes the pull request's title and body. SprintFoundry cleans them (mentions and closing keywords for other issues become code, so they notify and close nothing) and adds a footer: the job's own issue, the evidence, and "Built by SprintFoundry with Codex CLI".
+The builder writes the pull request's title and body. SprintFoundry cleans them, so they notify nobody and close or link no other issue (`@name` becomes `＠name`, `#12` becomes `＃12`), and adds a footer: the job's own issue, the evidence, and "Built by SprintFoundry with Codex CLI".
+
+Upgrading from milestone 3: stop every running `serve` before starting the new one against the same database.
 
 ## Build from Linear issues
 
@@ -122,10 +126,55 @@ export LINEAR_API_KEY=lin_api_...
 ```
 
 ```bash
-./sprintfoundry approve --repo owner/app --linear ENG-123 --checks checks.yaml
+./sprintfoundry approve --repo owner/app --linear ENG-123
 ```
 
 The rest works as for GitHub issues. `serve` also lists open Linear issues labelled `sprintfoundry`. The branch carries the identifier and the pull request says `Fixes ENG-123`, so Linear's GitHub integration links them and moves the issue when the pull request merges. SprintFoundry never writes to Linear. See `docs/design/0010-linear-issues-and-builder-written-pull-requests.md`.
+
+## Roles, skills and drafted checks
+
+SprintFoundry has two agent roles. Both run Codex CLI in a sandbox with no key.
+
+| | Builder | Reviewer |
+|---|---|---|
+| Job | Writes the change | Drafts the checks and the interface notes |
+| Is given | The repository, the criteria, feedback | The issue text and the unchanged application, running as a preview |
+| Never gets | The checks, the run spec, any key | Any code, any key |
+| Model | `serve --builder-model` (default: `--model`) | `approve --reviewer-model` |
+
+The reviewer only drafts. It never judges a candidate. Only the frozen suite, run by the check runner, can pass a change.
+
+**Drafting.** `approve` without `--checks` builds the unchanged application at the head of the target branch, lets the reviewer look at it, and runs the reviewer's draft against it. Each drafted check says whether it should fail on the unchanged application (`baseline: fails`, new behaviour) or pass (`baseline: passes`, existing behaviour). A check that does neither is flagged, not dropped. The screen shows the issue text, the interface notes the builder will get, every check with what it did, the reviewer's rationale, the skills each role will get, and a digest. Then:
+
+- `approve ... --digest D` approves the stored draft, built on the commit it was drafted against and under the run spec it was drafted with. The reviewer is not asked again.
+- `approve ... --digest D --redraft "note"` asks the reviewer for another draft with your note. `--redraft` needs `--digest`.
+- The draft is also written as files under `<home>/drafts/<prefix>/`. Edit them and pass `--checks` and `--interface` to run the edited draft against the unchanged application again. If you delete the `baseline` fields, it is approved like a hand-written suite.
+
+The evaluation allowance and the request cap are counted per issue text, so editing the notes gives the builder nothing new. Drafting and building share the cap, and a draft is refused before any model call once the cap is used.
+
+**Skills.** A skill is a folder with a `SKILL.md` that has `name` and `description`. You register skills with SprintFoundry, never through the repository, and each one belongs to a role:
+
+```bash
+./sprintfoundry skills add --role builder --from ./skills/company-conventions
+```
+
+```bash
+./sprintfoundry skills add --role reviewer --repo owner/app --from ./skills/api-testing
+```
+
+```bash
+./sprintfoundry skills add --role builder --from https://github.com/org/skills --path go-style --commit 0123abc...
+```
+
+```bash
+./sprintfoundry skills list
+```
+
+```bash
+./sprintfoundry skills remove --role builder --name company-conventions
+```
+
+Without `--repo`, a skill is for every repository. A source on GitHub is fetched once, at the commit you name, and stored. The builder reads everything in a builder skill, so never put checks in one. A skill that holds a key or token is refused, and so is one with a `.git` inside. Each job freezes the skills of each role when you approve it. They are copied into the sandbox's home, to both `~/.agents/skills` and `~/.codex/skills`, and never into the repository. A passing change that copies a skill file into the code goes to a person, and the evidence names the builder's skill list. See `docs/design/0011-roles-skills-and-drafted-checks.md`.
 
 ## Layout
 

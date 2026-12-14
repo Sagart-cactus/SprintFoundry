@@ -131,8 +131,13 @@ CREATE INDEX IF NOT EXISTS sf_jobs_open ON sf_jobs (seq) WHERE state IN ('queued
 ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'github';
 ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS issue_key text NOT NULL DEFAULT '';
 ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS issue_title text NOT NULL DEFAULT '';
+-- issue_uid is Linear's own ID for the issue, which stays the same when the
+-- issue moves to another team and its identifier changes. A job is unique
+-- per issue and criteria: by number for GitHub, by issue_uid for Linear.
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS issue_uid text NOT NULL DEFAULT '';
 ALTER TABLE sf_jobs DROP CONSTRAINT IF EXISTS sf_jobs_repository_issue_criteria_digest_key;
-CREATE UNIQUE INDEX IF NOT EXISTS sf_jobs_issue_criteria ON sf_jobs (repository, source, issue, issue_key, criteria_digest);
+DROP INDEX IF EXISTS sf_jobs_issue_criteria;
+CREATE UNIQUE INDEX IF NOT EXISTS sf_jobs_issue_uid_criteria ON sf_jobs (repository, source, issue, issue_uid, criteria_digest);
 
 -- One row per builder round of a job. A row exists only once its evaluation
 -- has been taken from the allowance, in the same transaction, so a crash can
@@ -168,3 +173,50 @@ CREATE TABLE IF NOT EXISTS sf_spend (
     reserved        integer NOT NULL DEFAULT 0,
     PRIMARY KEY (repository, criteria_digest)
 );
+
+-- The digest of the issue text a job's criteria were drafted from. When set,
+-- the evaluation allowance and the request cap are keyed by it instead of by
+-- the criteria digest. The frozen skill lists of the two roles are digests of
+-- stored skill-list inputs; empty means none.
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS issue_digest text NOT NULL DEFAULT '';
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS builder_skills text NOT NULL DEFAULT '';
+ALTER TABLE sf_jobs ADD COLUMN IF NOT EXISTS reviewer_skills text NOT NULL DEFAULT '';
+
+-- Registered skills. An empty repository means the whole organisation.
+CREATE TABLE IF NOT EXISTS sf_skills (
+    role       text        NOT NULL,
+    repository text        NOT NULL DEFAULT '',
+    name       text        NOT NULL,
+    digest     text        NOT NULL REFERENCES sf_inputs (digest),
+    added_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (role, repository, name)
+);
+
+-- Drafts of a check suite and interface notes, stored by their approval
+-- digest when a person is shown them, so that the second `approve` approves
+-- exactly what was shown, on the base commit it was drafted against (design
+-- 0011). The baseline is what the draft did on the unchanged application, as
+-- shown; like the rationale, no approval depends on it. A draft is not a job.
+CREATE TABLE IF NOT EXISTS sf_drafts (
+    digest          text        PRIMARY KEY,
+    repository      text        NOT NULL,
+    source          text        NOT NULL,
+    issue_ref       text        NOT NULL,
+    issue_digest    text        NOT NULL,
+    base            text        NOT NULL,
+    base_branch     text        NOT NULL,
+    criteria_digest text        NOT NULL REFERENCES sf_inputs (digest),
+    suite_digest    text        NOT NULL REFERENCES sf_inputs (digest),
+    interface       text        NOT NULL DEFAULT '',
+    rationale       text        NOT NULL DEFAULT '',
+    builder_skills  text        NOT NULL DEFAULT '',
+    reviewer_skills text        NOT NULL DEFAULT '',
+    baseline        jsonb       NOT NULL DEFAULT '[]',
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+-- The run spec a draft was made and run against. A job approved from the
+-- draft uses it, so its checks were baselined under the spec they run under.
+ALTER TABLE sf_drafts ADD COLUMN IF NOT EXISTS runspec_digest text NOT NULL DEFAULT '';
+-- Linear's own ID for the issue of a draft, which stays the same when the
+-- issue's identifier changes; empty for a GitHub issue.
+ALTER TABLE sf_drafts ADD COLUMN IF NOT EXISTS issue_uid text NOT NULL DEFAULT '';

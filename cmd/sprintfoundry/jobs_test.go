@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/sagart-cactus/sprintfoundry/internal/forge/github"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
+	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres"
 )
 
 func TestIssueCriteriaRefusesTextATerminalWouldHide(t *testing.T) {
@@ -113,5 +118,59 @@ func TestAnApprovedIssueNamesItself(t *testing.T) {
 	}
 	if strings.Join(gh.flag(), " ") != "--issue 12" || strings.Join(lin.flag(), " ") != "--linear ENG-7" {
 		t.Errorf("flags %v %v", gh.flag(), lin.flag())
+	}
+}
+
+// Approval shows each role's skills, then freezes them with the job: a role
+// without skills keeps an empty digest, and a later change to the registry
+// does not change what the job gets.
+func TestApprovalFreezesEachRolesSkills(t *testing.T) {
+	store := useSkillStore(t)
+	ctx := context.Background()
+	add := func(role, repository, name, body string) skills.Skill {
+		t.Helper()
+		sk, err := skills.Load(writeSkill(t, filepath.Join(t.TempDir(), name), name, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutSkill(ctx, role, repository, sk); err != nil {
+			t.Fatal(err)
+		}
+		return sk
+	}
+	add(postgres.RoleBuilder, "", "go-style", "Prefer small functions.")
+	repoStyle := add(postgres.RoleBuilder, "github.com/o/r", "go-style", "Prefer table tests.")
+	conventions := add(postgres.RoleBuilder, "", "conventions", "Name things plainly.")
+	add(postgres.RoleReviewer, "github.com/other/repo", "api-testing", "Test the API.")
+
+	resolved, err := resolveRoleSkills(ctx, store, "github.com/o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	resolved.write(&out)
+	want := "Skills the builder would get: conventions (" + shortDigest(conventions.Digest) + "), go-style (" + shortDigest(repoStyle.Digest) + ")\n" +
+		"Skills the reviewer would get: none\n"
+	if out.String() != want {
+		t.Errorf("shown:\n%s\nwant:\n%s", out.String(), want)
+	}
+
+	var job postgres.Job
+	if err := resolved.freeze(ctx, store, &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.ReviewerSkills != "" {
+		t.Errorf("a role without skills froze %q", job.ReviewerSkills)
+	}
+	if job.BuilderSkills != resolved.builder.Digest() {
+		t.Fatalf("builder skills %q, want %q", job.BuilderSkills, resolved.builder.Digest())
+	}
+	add(postgres.RoleBuilder, "", "late", "Added after approval.")
+	frozen, err := store.SkillList(ctx, job.BuilderSkills)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(frozen, resolved.builder) {
+		t.Errorf("frozen %v, want %v", frozen, resolved.builder)
 	}
 }

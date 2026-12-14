@@ -21,7 +21,8 @@ Commands:
   run       Run Codex CLI on a repository in a keyless sandbox, check and sign
   register  Register the criteria, checks and run spec for a GitHub repository
   check     Check a pull request or a merged commit and post a commit status
-  approve   Approve a GitHub issue's text as the criteria of a job
+  approve   Approve an issue's text as the criteria of a job; the reviewer drafts the checks
+  skills    Register skills for the builder or reviewer: add, list, remove
   serve     Run approved jobs; a job survives the controller being stopped
   jobs      List jobs and where each one stands
   publish   Approve pushing a job's passing change and opening its pull request
@@ -55,6 +56,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return checkCommand(args[1:], stdout, stderr)
 	case "approve":
 		return approveCommand(args[1:], stdout, stderr)
+	case "skills":
+		return skillsCommand(args[1:], stdout, stderr)
 	case "serve":
 		return serveCommand(args[1:], stdout, stderr)
 	case "jobs":

@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/sagart-cactus/sprintfoundry/internal/agent"
 	"github.com/sagart-cactus/sprintfoundry/internal/agent/sandboxed"
+	"github.com/sagart-cactus/sprintfoundry/internal/checks"
 	"github.com/sagart-cactus/sprintfoundry/internal/controller"
 	"github.com/sagart-cactus/sprintfoundry/internal/evaluate"
 	"github.com/sagart-cactus/sprintfoundry/internal/evidence"
@@ -32,6 +32,7 @@ import (
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/sandbox/containerbox"
 	"github.com/sagart-cactus/sprintfoundry/internal/signer"
+	"github.com/sagart-cactus/sprintfoundry/internal/skills"
 	"github.com/sagart-cactus/sprintfoundry/internal/store/postgres"
 	"github.com/sagart-cactus/sprintfoundry/internal/textsafe"
 )
@@ -108,6 +109,7 @@ func linearJobID(repository, key string, criteriaDigest string) string {
 // approvedIssue is the issue a job is approved from, wherever it lives.
 type approvedIssue struct {
 	source, key string
+	uid         string // Linear's own ID for the issue
 	number      int
 	title, body string
 	open        bool
@@ -127,6 +129,18 @@ func (i approvedIssue) flag() []string {
 	return []string{"--issue", strconv.Itoa(i.number)}
 }
 
+// modelKey is the key the proxy gives the model API: OPENAI_API_KEY, or
+// none for a local plain-HTTP model. It never reaches a sandbox.
+func modelKey(upstream string) (string, error) {
+	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
+		return key, nil
+	}
+	if u, err := url.Parse(upstream); err == nil && u.Scheme == "http" && proxy.PlainHTTPHost(u.Hostname()) {
+		return "no-key-needed-for-a-local-model", nil
+	}
+	return "", errors.New("set OPENAI_API_KEY; it is given to the proxy only, never to the sandbox")
+}
+
 func approveCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -134,173 +148,249 @@ func approveCommand(args []string, stdout, stderr io.Writer) int {
 	repo := fs.String("repo", "", "the GitHub repository, as owner/name (required)")
 	issueNumber := fs.Int("issue", 0, "the GitHub issue whose text becomes the criteria")
 	linearID := fs.String("linear", "", "the Linear issue, such as ENG-123, whose text becomes the criteria; needs "+linear.KeyEnv)
-	checksPath := fs.String("checks", "", "the check suite written for this issue (required)")
+	checksPath := fs.String("checks", "", "a check suite for this issue, written by hand or a draft a person edited (default: the reviewer drafts one)")
+	interfacePath := fs.String("interface", "", "interface notes for the builder, with --checks; they become part of the criteria")
 	specPath := fs.String("runspec", "", "the run spec (default: the one registered for the repository)")
-	digest := fs.String("digest", "", "the criteria digest the first call printed; approves exactly that text")
+	digest := fs.String("digest", "", "the approval digest the first call printed; approves exactly what it showed")
 	again := fs.Bool("again", false, "approve although the issue already has a job (a new job gets a new evaluation allowance)")
+	redraft := fs.String("redraft", "", "ask the reviewer for a new draft of the draft --digest names, with this note")
+	reviewerModel := fs.String("reviewer-model", "gpt-5", "the model the reviewer uses")
+	upstream := fs.String("upstream", "https://api.openai.com", "the model API the proxy forwards to")
+	maxRequests := fs.Int64("max-requests", 40, "the most model requests one draft may make")
+	requestCap := fs.Int("request-cap", 240, "the most model requests reserved for one repository and issue text, across drafts and jobs")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, "Usage: sprintfoundry approve --repo OWNER/NAME (--issue N | --linear ENG-123) --checks F [--runspec F] [--digest D]\n\n"+
-			"Freezes an issue's title and body as the criteria of a job, with the check suite and run spec.\n"+
-			"The issue is a GitHub issue of the repository, or a Linear issue; the change goes to the repository.\n"+
-			"The first call shows the text and its digest; a second call with --digest approves exactly that\n"+
-			"text, so an edit to the issue in between is caught. Later edits to the issue change nothing.\n\n")
+		fmt.Fprint(stderr, "Usage: sprintfoundry approve --repo OWNER/NAME (--issue N | --linear ENG-123) [--checks F [--interface F]]\n"+
+			"                           [--runspec F] [--digest D [--redraft NOTE]]\n\n"+
+			"Freezes an issue's title and body as the criteria of a job, with a check suite, the run spec and\n"+
+			"the skills registered for each role. The issue is a GitHub issue of the repository, or a Linear\n"+
+			"issue; the change goes to the repository.\n\n"+
+			"Without --checks, the reviewer drafts a check suite and interface notes against the unchanged\n"+
+			"application at the head of the target branch, and the draft is run against it. One screen shows\n"+
+			"the issue text, the notes, every check with what it did, the reviewer's rationale, the skills\n"+
+			"each role would get and an approval digest. A second call with --digest approves exactly that\n"+
+			"draft, built on that commit. --redraft asks the reviewer again with a note; every draft counts\n"+
+			"against the request cap the builder also draws on.\n\n"+
+			"With --checks, the suite is the person's. A draft they edited, with its baseline fields, is run\n"+
+			"against the unchanged application again and shown as a draft. A suite without them is approved\n"+
+			"as written: the first call shows the criteria and the skills, and a second call with --digest\n"+
+			"approves exactly that, so an edit to the issue in between is caught. Later edits to the issue\n"+
+			"change nothing.\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if !github.ValidRepo(*repo) || (*issueNumber < 1) == (*linearID == "") || *checksPath == "" || fs.NArg() != 0 {
+	if !github.ValidRepo(*repo) || (*issueNumber < 1) == (*linearID == "") || fs.NArg() != 0 ||
+		(*interfacePath != "" && *checksPath == "") || (*redraft != "" && (*digest == "" || *checksPath != "")) {
 		fs.Usage()
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	fail := func(err error) int { fmt.Fprintf(stderr, "sprintfoundry: %v\n", err); return 1 }
+	fail := func(err error) int { fmt.Fprintf(stderr, "sprintfoundry: %s\n", printable(err.Error())); return 1 }
 	key, ok := linear.NormalIdentifier(*linearID)
 	if *linearID != "" && !ok {
-		return fail(fmt.Errorf("%s is not a Linear issue identifier such as ENG-123", printable(*linearID)))
+		return fail(fmt.Errorf("%s is not a Linear issue identifier such as ENG-123", *linearID))
 	}
 
-	token, err := github.TokenFromGH(ctx)
+	// A suite the person gives is read first: whether it has baseline
+	// fields decides what happens.
+	var suite []byte
+	var parsed checks.Suite
+	var baselines map[string]checks.Baseline
+	var rawNotes string
+	if *checksPath != "" {
+		var err error
+		if suite, err = os.ReadFile(*checksPath); err != nil {
+			return fail(err)
+		}
+		if parsed, baselines, err = checks.ParseDraft(suite); err != nil {
+			return fail(fmt.Errorf("%s: %w", *checksPath, err))
+		}
+		if *interfacePath != "" {
+			raw, err := os.ReadFile(*interfacePath)
+			if err != nil {
+				return fail(err)
+			}
+			rawNotes = string(raw)
+		}
+	}
+	drafting := *checksPath == "" && (*digest == "" || *redraft != "")
+	timeout := 5 * time.Minute
+	switch {
+	case drafting:
+		timeout = 45 * time.Minute
+	case len(baselines) > 0:
+		timeout = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var reviewerKey string
+	if drafting {
+		var err error
+		if reviewerKey, err = modelKey(*upstream); err != nil {
+			fmt.Fprintf(stderr, "sprintfoundry: %v\n", err)
+			return 2
+		}
+	}
+
+	remote, err := approveRemoteWith(ctx)
 	if err != nil {
 		return fail(err)
 	}
-	client := &github.Client{Token: token}
-	var issue approvedIssue
-	if *linearID != "" {
-		apiKey, err := linear.KeyFromEnv()
-		if err != nil {
-			return fail(err)
-		}
-		li, err := (&linear.Client{Key: apiKey}).GetIssue(ctx, key)
-		if err != nil {
-			return fail(err)
-		}
-		issue = approvedIssue{source: postgres.SourceLinear, key: li.Identifier, title: li.Title, body: li.Description, open: li.Open()}
-	} else {
-		gi, err := client.GetIssue(ctx, *repo, *issueNumber)
-		if err != nil {
-			return fail(err)
-		}
-		issue = approvedIssue{source: postgres.SourceGitHub, number: gi.Number, title: gi.Title, body: gi.Body,
-			open: !gi.PullRequest && gi.State == "open"}
+	issue, err := remote.issue(ctx, *repo, *issueNumber, key)
+	if err != nil {
+		return fail(err)
+	}
+	if key != "" && issue.key != key {
+		fmt.Fprintf(stdout, "%s is now %s.\n", key, printable(issue.key))
 	}
 	if !issue.open {
 		return fail(fmt.Errorf("%s is not an open issue", issue.ref()))
 	}
-	criteria, err := criteriaText(issue.title, issue.body)
+	issueText, err := criteriaText(issue.title, issue.body)
 	if err != nil {
 		return fail(err)
 	}
-	got := postgres.Digest(criteria)
-	if *digest == "" {
-		fmt.Fprintf(stdout, "The criteria for issue %s, to be built on %s, would be:\n\n", issue.ref(), *repo)
-		for _, line := range strings.Split(strings.TrimRight(string(criteria), "\n"), "\n") {
-			fmt.Fprintf(stdout, "  | %s\n", line)
-		}
-		again := append([]string{"sprintfoundry", "approve", "--repo", *repo}, issue.flag()...)
-		again = append(again, "--checks", *checksPath)
-		if *specPath != "" {
-			again = append(again, "--runspec", *specPath)
-		}
-		again = append(again, "--digest", got)
-		fmt.Fprintf(stdout, "\nCriteria digest: %s\nIf this is what should be built, approve exactly this text:\n  %s\n", got, shellQuote(again))
-		return 3
-	}
-	if *digest != got {
-		return fail(fmt.Errorf("the issue changed since its text was shown (digest now %s); read it again", got))
-	}
-
-	env, err := open(ctx, *home, func(string, ...any) {})
+	env, err := openApproveEnv(ctx, *home, func(string, ...any) {})
 	if err != nil {
 		return fail(err)
 	}
 	defer env.store.Close()
-	repository := githubRepository(*repo)
-	// Every new text of an issue would start with a fresh allowance and a
-	// fresh request cap. Say so, and ask for it explicitly.
-	jobs, err := env.store.Jobs(ctx)
-	if err != nil {
-		return fail(err)
-	}
-	var earlier []string
-	for _, j := range jobs {
-		if j.Repository == repository && j.Source == issue.source && j.IssueRef() == issue.ref() {
-			earlier = append(earlier, fmt.Sprintf("%s (%s)", j.ID, j.State))
-		}
-	}
-	if len(earlier) > 0 && !*again {
-		return fail(fmt.Errorf("issue %s already has jobs: %s. A new job starts with a new evaluation allowance and request cap; pass --again if that is what you want", issue.ref(), strings.Join(earlier, ", ")))
-	}
-	reg, err := env.store.Registered(ctx, repository)
-	if err != nil && !errors.Is(err, postgres.ErrNotFound) {
-		return fail(err)
-	}
-	suite, err := os.ReadFile(*checksPath)
-	if err != nil {
-		return fail(err)
-	}
-	var spec []byte
-	switch {
-	case *specPath != "":
-		if spec, err = os.ReadFile(*specPath); err != nil {
-			return fail(err)
-		}
-	case reg.RunSpecDigest != "":
-		if spec, err = env.store.GetInput(ctx, reg.RunSpecDigest); err != nil {
-			return fail(err)
-		}
-	default:
-		return fail(fmt.Errorf("%s has no registered run spec; pass --runspec", repository))
-	}
-	parsed, err := controller.ParseInputs(criteria, suite, spec)
-	if err != nil {
-		return fail(err)
-	}
-	branch := reg.Branch
-	if branch == "" {
-		if branch, err = client.DefaultBranch(ctx, *repo); err != nil {
-			return fail(err)
-		}
-	}
-	gh := &github.Repo{Client: client, Name: *repo, Token: token}
-	base, found, err := gh.FindBranch(ctx, branch)
-	if err != nil {
-		return fail(err)
-	}
-	if !found {
-		return fail(fmt.Errorf("branch %q not found on %s", branch, *repo))
-	}
-	storeDir := env.home.Path("repos", strings.ToLower(*repo)+".git")
-	if err := os.MkdirAll(filepath.Dir(storeDir), 0o700); err != nil {
-		return fail(err)
-	}
-	if err := github.Fetch(ctx, storeDir, *repo, base, token); err != nil {
-		return fail(err)
-	}
 
-	job := postgres.Job{ID: jobID(repository, issue.number, got), Repository: repository, Source: issue.source,
-		Issue: issue.number, IssueKey: issue.key, IssueTitle: strings.TrimSpace(issue.title), Base: base, BaseBranch: branch}
-	if issue.source == postgres.SourceLinear {
-		job.ID = linearJobID(repository, issue.key, got)
+	a := &approval{env: env, remote: remote, repo: *repo, repository: githubRepository(*repo), issue: issue,
+		issueText: issueText, issueDigest: postgres.Digest(issueText), specPath: *specPath, again: *again,
+		stdout: stdout, stderr: stderr}
+	a.command = append([]string{"sprintfoundry", "approve"}, a.commandFlags(fs, *home)...)
+	var code int
+	switch {
+	case drafting:
+		var previous *postgres.Draft
+		if *redraft != "" {
+			d, err := a.storedDraft(ctx, *digest)
+			if err != nil {
+				return fail(err)
+			}
+			previous = &d
+		}
+		code, err = a.draftByReviewer(ctx, reviewerSettings{model: *reviewerModel, upstream: *upstream, key: reviewerKey,
+			maxRequests: *maxRequests, requestCap: *requestCap}, previous, *redraft)
+	case *checksPath == "":
+		code, err = a.approveDraft(ctx, *digest)
+	case len(baselines) > 0:
+		if *digest != "" {
+			return fail(fmt.Errorf("%s has baseline fields, so the first call ran it against the unchanged application and stored it as a draft; approve that draft with --digest alone", *checksPath))
+		}
+		code, err = a.draftEdited(ctx, parsed, baselines, rawNotes)
+	default:
+		code, err = a.handWritten(ctx, suite, rawNotes, *digest, *checksPath, *interfacePath)
 	}
-	if job.Inputs.CriteriaDigest, err = env.store.PutInput(ctx, "criteria", criteria); err != nil {
+	if err != nil {
 		return fail(err)
 	}
-	job.Inputs.SuiteDigest, job.Inputs.RunSpecDigest = parsed.SuiteDigest(), parsed.Spec().Digest()
-	if err := env.store.PutInputAs(ctx, "check-suite", job.Inputs.SuiteDigest, suite); err != nil {
-		return fail(err)
+	return code
+}
+
+// handWritten approves a suite written by hand, as before drafts existed:
+// no base build, and the base is the branch head at the second call. The
+// approval digest covers the criteria and the skill lists.
+func (a *approval) handWritten(ctx context.Context, suite []byte, rawNotes, digest, checksPath, interfacePath string) (int, error) {
+	criteria := criteriaWithNotes(a.issueText, cleanText(rawNotes))
+	// The skills each role gets are resolved now: shown on the first call,
+	// frozen with the job on the second.
+	resolved, err := resolveRoleSkills(ctx, a.env.store, a.repository)
+	if err != nil {
+		return 0, err
 	}
-	if err := env.store.PutInputAs(ctx, "run-spec", job.Inputs.RunSpecDigest, spec); err != nil {
-		return fail(err)
+	got := handWrittenDigest(postgres.Digest(criteria), listDigest(resolved.builder), listDigest(resolved.reviewer))
+	if digest == "" {
+		fmt.Fprintf(a.stdout, "The criteria for issue %s, to be built on %s, would be:\n\n", a.issue.ref(), a.repo)
+		quote(a.stdout, string(criteria))
+		fmt.Fprintln(a.stdout)
+		resolved.write(a.stdout)
+		more := []string{"--checks", checksPath}
+		if interfacePath != "" {
+			more = append(more, "--interface", interfacePath)
+		}
+		fmt.Fprintf(a.stdout, "\nApproval digest: %s\nIf this is what should be built, approve exactly this:\n  %s\n",
+			got, a.commandWith(append(more, "--digest", got)...))
+		return 3, nil
 	}
-	if err := env.store.CreateJob(ctx, job); err != nil {
-		return fail(err)
+	if digest != got {
+		return 0, fmt.Errorf("the issue, the notes or the skills changed since they were shown (digest now %s); read them again", got)
 	}
-	fmt.Fprintf(stdout, "Approved job %s: issue %s, built on %s at %s.\n`sprintfoundry serve` runs it.\n", job.ID, issue.ref(), branch, base[:12])
-	return 0
+	branch, base, err := a.base(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := a.fetch(ctx, base); err != nil {
+		return 0, err
+	}
+	var frozen postgres.Job
+	if err := resolved.freeze(ctx, a.env.store, &frozen); err != nil {
+		return 0, err
+	}
+	return a.createJob(ctx, jobInputs{criteria: criteria, suite: suite, base: base, branch: branch,
+		builderSkills: frozen.BuilderSkills, reviewerSkills: frozen.ReviewerSkills})
+}
+
+// quote shows text as a quoted block, each line made safe to print.
+func quote(w io.Writer, text string) {
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		fmt.Fprintf(w, "  | %s\n", printable(line))
+	}
+}
+
+// roleSkills are the skills each role gets for a repository.
+type roleSkills struct {
+	builder, reviewer postgres.SkillList
+}
+
+func resolveRoleSkills(ctx context.Context, s *postgres.Store, repository string) (roleSkills, error) {
+	builder, err := s.ResolveSkills(ctx, postgres.RoleBuilder, repository)
+	if err != nil {
+		return roleSkills{}, err
+	}
+	reviewer, err := s.ResolveSkills(ctx, postgres.RoleReviewer, repository)
+	if err != nil {
+		return roleSkills{}, err
+	}
+	return roleSkills{builder: builder, reviewer: reviewer}, nil
+}
+
+// write shows each role's skills by name and short digest.
+func (r roleSkills) write(w io.Writer) {
+	for _, role := range []struct {
+		name string
+		list postgres.SkillList
+	}{{postgres.RoleBuilder, r.builder}, {postgres.RoleReviewer, r.reviewer}} {
+		names := "none"
+		if len(role.list) > 0 {
+			var each []string
+			for _, sk := range role.list {
+				each = append(each, fmt.Sprintf("%s (%s)", sk.Name, shortDigest(sk.Digest)))
+			}
+			names = strings.Join(each, ", ")
+		}
+		fmt.Fprintf(w, "Skills the %s would get: %s\n", role.name, printable(names))
+	}
+}
+
+// freeze stores each role's skill list with the job. A role without skills
+// leaves its digest empty.
+func (r roleSkills) freeze(ctx context.Context, s *postgres.Store, job *postgres.Job) error {
+	var err error
+	if len(r.builder) > 0 {
+		if job.BuilderSkills, err = s.FreezeSkillList(ctx, r.builder); err != nil {
+			return err
+		}
+	}
+	if len(r.reviewer) > 0 {
+		if job.ReviewerSkills, err = s.FreezeSkillList(ctx, r.reviewer); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func serveCommand(args []string, stdout, stderr io.Writer) int {
@@ -309,7 +399,8 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	home := homeFlag(fs)
 	workers := fs.Int("workers", 2, "how many jobs run at once")
 	once := fs.Bool("once", false, "stop when no job is left instead of waiting for more")
-	model := fs.String("model", "gpt-5", "the model Codex CLI uses")
+	model := fs.String("model", "gpt-5", "the model Codex CLI uses, unless --builder-model names another")
+	builderModel := fs.String("builder-model", "", "the model the builder uses (default: the value of --model)")
 	upstream := fs.String("upstream", "https://api.openai.com", "the model API the proxy forwards to")
 	perAttempt := fs.Int64("max-requests", 40, "the most model requests one builder attempt may make")
 	autoPublish := fs.Bool("auto-publish", false, "push a passing change and open its pull request without waiting for `sprintfoundry publish`.\nPushing runs the repository's own CI on the builder's code, with that CI's secrets")
@@ -326,14 +417,13 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	key := os.Getenv("OPENAI_API_KEY")
-	if key == "" {
-		if u, err := url.Parse(*upstream); err == nil && u.Scheme == "http" && proxy.PlainHTTPHost(u.Hostname()) {
-			key = "no-key-needed-for-a-local-model"
-		} else {
-			fmt.Fprintln(stderr, "sprintfoundry: set OPENAI_API_KEY; it is given to the proxy only, never to the sandbox")
-			return 2
-		}
+	if *builderModel == "" {
+		*builderModel = *model
+	}
+	key, err := modelKey(*upstream)
+	if err != nil {
+		fmt.Fprintf(stderr, "sprintfoundry: %v\n", err)
+		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -394,10 +484,17 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 				return controller.JobDeps{}, controller.JobSettings{}, err
 			}
 			log := func(format string, args ...any) { say("["+job.ID+"] "+format, args...) }
+			// The skills frozen with the job; a job approved without any
+			// has none. None may hold a secret this job runs with.
+			builderSkills, skillBlobs, err := jobBuilderSkills(ctx, env.store, job,
+				modelKeySecret(key), ghTokenSecret(token), linearKeySecret())
+			if err != nil {
+				return controller.JobDeps{}, controller.JobSettings{}, err
+			}
 			builder := &attemptAgent{env: env, labels: labels, jobID: job.ID, work: work, storeDir: storeDir, parent: job.Base,
 				agentImage: agentImage, proxyCfg: containerbox.ProxyConfig{Image: proxyImage, Preset: "openai-responses",
-					Upstream: *upstream, Key: key, MaxRequests: *perAttempt, Model: *model, MaxTokens: *maxTokens, TempDir: env.home.Dir},
-				model: *model, log: log}
+					Upstream: *upstream, Key: key, MaxRequests: *perAttempt, Model: *builderModel, MaxTokens: *maxTokens, TempDir: env.home.Dir},
+				model: *builderModel, skills: builderSkills, log: log}
 			deps := controller.JobDeps{
 				Deps: controller.Deps{Signer: env.signer, Agent: builder, Build: env.build, Now: time.Now, Log: log,
 					Evaluate: func(ctx context.Context, req evaluate.Request) (evaluate.Result, error) {
@@ -409,7 +506,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 			return deps, controller.JobSettings{
 				RepairRounds: *repairs, RequestsPerAttempt: int(*perAttempt), RequestCap: *requestCap, MaxAttempts: 2,
 				Purpose: signer.PurposeDemo, ImageName: job.Repository, DigestKind: evidence.ImageConfig,
-				RunnerImage: runnerImage, NameKey: env.nameKey, Labels: labels, AutoPublish: *autoPublish,
+				RunnerImage: runnerImage, NameKey: env.nameKey, Labels: labels, AutoPublish: *autoPublish, SkillBlobs: skillBlobs,
 			}, nil
 		},
 	}
@@ -425,6 +522,25 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// jobBuilderSkills loads the builder skills frozen with a job. A skill that
+// holds one of the secrets the job runs with is never given to the builder:
+// the job goes to a person, with the kind of secret but never its value.
+func jobBuilderSkills(ctx context.Context, store controller.SkillSource, job postgres.Job, secrets ...skillSecret) ([]skills.Skill, map[string]string, error) {
+	list, blobs, err := controller.LoadSkills(ctx, store, job.BuilderSkills)
+	if err != nil {
+		return nil, nil, err
+	}
+	name, kind, err := skillHoldingSecret(list, secrets...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kind != "" {
+		return nil, nil, fmt.Errorf("%w: builder skill %s of job %s holds a secret (%s), so the builder was not started; remove the secret from the skill",
+			controller.ErrPermanent, printable(name), job.ID, kind)
+	}
+	return list, blobs, nil
+}
+
 // listWaiting shows labelled issues that have no job yet: GitHub issues of
 // registered repositories, and Linear issues when there is a Linear key.
 func listWaiting(ctx context.Context, store *postgres.Store, client *github.Client, lin *linear.Client, say func(string, ...any)) {
@@ -432,7 +548,7 @@ func listWaiting(ctx context.Context, store *postgres.Store, client *github.Clie
 	have := map[string]bool{}
 	for _, j := range jobs {
 		if j.Source == postgres.SourceLinear {
-			have[j.IssueKey] = true
+			have[j.IssueUID] = true
 		} else {
 			have[fmt.Sprintf("%s#%d", j.Repository, j.Issue)] = true
 		}
@@ -450,7 +566,7 @@ func listWaiting(ctx context.Context, store *postgres.Store, client *github.Clie
 		}
 		for _, i := range issues {
 			if !have[fmt.Sprintf("%s#%d", r.Repository, i.Number)] {
-				say("Waiting for approval: %s#%d %q (sprintfoundry approve --repo %s --issue %d --checks ...)", repo, i.Number, i.Title, repo, i.Number)
+				say("Waiting for approval: %s#%d %q (sprintfoundry approve --repo %s --issue %d)", repo, i.Number, i.Title, repo, i.Number)
 			}
 		}
 	}
@@ -463,8 +579,8 @@ func listWaiting(ctx context.Context, store *postgres.Store, client *github.Clie
 		return
 	}
 	for _, i := range issues {
-		if !have[i.Identifier] {
-			say("Waiting for approval: Linear %s %q (sprintfoundry approve --repo OWNER/NAME --linear %s --checks ...)", i.Identifier, i.Title, i.Identifier)
+		if !have[i.ID] {
+			say("Waiting for approval: Linear %s %q (sprintfoundry approve --repo OWNER/NAME --linear %s)", i.Identifier, i.Title, i.Identifier)
 		}
 	}
 }
@@ -517,7 +633,10 @@ type attemptAgent struct {
 	agentImage       string
 	proxyCfg         containerbox.ProxyConfig
 	model            string
-	log              func(string, ...any)
+	// skills are the job's frozen builder skills, copied into the sandbox
+	// for every attempt.
+	skills []skills.Skill
+	log    func(string, ...any)
 }
 
 func (a *attemptAgent) Name() string { return "Codex CLI" }
@@ -542,7 +661,7 @@ func (a *attemptAgent) Run(ctx context.Context, _ sandbox.Sandbox, _ string, tas
 		Spec: sandbox.Spec{Image: a.agentImage, Network: sandbox.NetworkProxyOnly,
 			Env: map[string]string{"HOME": "/home/agent", "CODEX_HOME": "/home/agent/.codex"}},
 		Guard: sandbox.Guard{WorkspaceRoot: a.work, AllowedEnv: []string{"HOME", "CODEX_HOME"}, Secrets: []string{a.proxyCfg.Key}},
-		Store: a.storeDir, Parent: a.parent, Script: script, Log: a.log,
+		Store: a.storeDir, Parent: a.parent, Script: script, Skills: a.skills, Log: a.log,
 	}
 	change, err := builder.Run(ctx, nil, "", task)
 	a.log("Model requests forwarded by the proxy for this attempt: %d of at most %d", net.Forwarded(context.WithoutCancel(ctx)), a.proxyCfg.MaxRequests)
