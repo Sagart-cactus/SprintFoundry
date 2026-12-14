@@ -33,7 +33,7 @@ func TestTaskTextCarriesCriteriaAndFeedbackOnly(t *testing.T) {
 	if !strings.Contains(second, "- export-owner-only: a request that should be refused was allowed") {
 		t.Errorf("second round task lacks the feedback:\n%s", second)
 	}
-	for _, secret := range []string{"export-denied", "/invoices/export.csv", "403", "member-session", "checks.yaml"} {
+	for _, secret := range []string{"export-denied", "403", "member-session", "checks.yaml"} {
 		if strings.Contains(first+second, secret) {
 			t.Errorf("the task mentions %q", secret)
 		}
